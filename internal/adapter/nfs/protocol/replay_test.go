@@ -469,8 +469,10 @@ func TestALookupAllocatesNothing(t *testing.T) {
 		t.Fatalf("the priming lookup answers %v with %v, want a plain miss", err, buf)
 	}
 
+	marked := headOf(call)
+
 	if n := testing.AllocsPerRun(100, func() {
-		buf, err := w.Lookup(context.Background(), headOf(call))
+		buf, err := w.Lookup(context.Background(), marked)
 		if buf != nil || !errors.Is(err, errReplaying) {
 			t.Fatalf("the marked call answers %v with %v, want the in-progress mark", err, buf)
 		}
@@ -500,8 +502,10 @@ func TestALookupAllocatesNothing(t *testing.T) {
 	cred := binary.BigEndian.AppendUint32(nil, 0) // a stamp, the least the shape needs
 	gss := nullCall(wire.ProgNFS, wire.VersNFS3, 0, wire.AuthGSS, cred, wire.AuthNone, nil, nil)
 
+	refused := headOf(gss)
+
 	if n := testing.AllocsPerRun(100, func() {
-		buf, err := w.Lookup(context.Background(), headOf(gss))
+		buf, err := w.Lookup(context.Background(), refused)
 		if buf != nil || err != nil {
 			t.Fatalf("the refused call answers %v with %v, want a plain miss", err, buf)
 		}
@@ -704,6 +708,91 @@ func TestTheIdentityFieldListsCoverEveryField(t *testing.T) {
 	}
 }
 
+// Each keyed field of the adapter's Identity changes the call's key where a
+// call can change it: what a call proves is its flavour, the claims it carries
+// its uid, gid and groups, the client it came from its address; and no field
+// the lists leave out is an input of the key, which the AUTH_SYS machine name,
+// the one part of a credential that is no claim, shows: a call that differs in
+// it alone is one client retrying one call.
+func TestEachKeyedIdentityFieldChangesTheKey(t *testing.T) {
+	here, there := netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")
+	base := sysCall(0x53, 0, "host", 1000, 100, []uint32{4, 24}, nil)
+	none := nullCall(wire.ProgNFS, wire.VersNFS3, 0, wire.AuthNone, nil, wire.AuthNone, nil, nil)
+	binary.BigEndian.PutUint32(none, 0x53)
+
+	keyFor := func(call []byte, addr netip.Addr) replayKey {
+		t.Helper()
+
+		c := wire.Call(call)
+
+		flavour, sys, err := checkAuth(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return keyOf(retryIdentityOf(c, flavour, &sys, addr, false), c)
+	}
+
+	want := keyFor(base, here)
+
+	// what a call proves differs, its claims alike, between AUTH_NONE and
+	// AUTH_SYS with every id zero and no group.
+	zero := sysCall(0x53, 0, "host", 0, 0, nil, nil)
+	zeroKey := keyFor(zero, here)
+
+	keyed := map[string][]func() replayKey{
+		"Proof": {
+			func() replayKey {
+				if keyFor(none, here) == zeroKey {
+					return want
+				}
+
+				return zeroKey
+			},
+		},
+		"Claims": {
+			func() replayKey {
+				return keyFor(sysCall(0x53, 0, "host", 1001, 100, []uint32{4, 24}, nil), here)
+			},
+			func() replayKey {
+				return keyFor(sysCall(0x53, 0, "host", 1000, 101, []uint32{4, 24}, nil), here)
+			},
+			func() replayKey {
+				return keyFor(sysCall(0x53, 0, "host", 1000, 100, []uint32{4, 25}, nil), here)
+			},
+			func() replayKey {
+				return keyFor(sysCall(0x53, 0, "host", 1000, 100, []uint32{4}, nil), here)
+			},
+		},
+		"Client": {
+			func() replayKey { return keyFor(base, there) },
+		},
+	}
+
+	for _, field := range identityKeyed {
+		changes, ok := keyed[field]
+		if !ok {
+			t.Errorf("no change of %s is tried, though the key is built from it", field)
+		}
+
+		for i, change := range changes {
+			if change() == want {
+				t.Errorf("change %d of %s leaves the key as it was", i, field)
+			}
+		}
+	}
+
+	for field := range keyed {
+		if !slices.Contains(identityKeyed, field) {
+			t.Errorf("%s is changed here but is no keyed field", field)
+		}
+	}
+
+	if keyFor(sysCall(0x53, 0, "other-host", 1000, 100, []uint32{4, 24}, nil), here) != want {
+		t.Error("a call that differs only in its AUTH_SYS machine name has another key")
+	}
+}
+
 // An uncacheable row's call is looked up nowhere: no mark, no entry, no byte
 // of its arguments hashed, so a retransmission of it is only ever run.
 func TestAnUncacheableRowIsLookedUpNowhere(t *testing.T) {
@@ -726,8 +815,10 @@ func TestAnUncacheableRowIsLookedUpNowhere(t *testing.T) {
 		t.Errorf("the uncacheable row leaves %d cached entries, want none", held)
 	}
 
+	uncacheable := headOf(read)
+
 	if n := testing.AllocsPerRun(100, func() {
-		if buf, err := w.Lookup(context.Background(), headOf(read)); buf != nil || err != nil {
+		if buf, err := w.Lookup(context.Background(), uncacheable); buf != nil || err != nil {
 			t.Fatalf("the uncacheable row answers %v with %v, want a plain miss", err, buf)
 		}
 	}); n != 0 {
@@ -837,7 +928,7 @@ func TestTheCacheHoldsSixtySecondsOfTheWriteMix(t *testing.T) {
 // from another call's bytes.
 func TestNewWiresTheOneCacheOverEveryConnection(t *testing.T) {
 	ts, _ := tables()
-	p := New(ts, &resources.Budgets{Reply: resources.NewWaitBudget("reply", 1<<20)})
+	p := New(ts, &resources.Budgets{Reply: resources.NewWaitBudget("reply", 1<<20)}, nil)
 	a, z := p.NewConn(nil), p.NewConn(nil)
 	ra, okA := a.Replay.(*replayStage)
 
@@ -848,7 +939,7 @@ func TestNewWiresTheOneCacheOverEveryConnection(t *testing.T) {
 	}
 
 	for _, none := range []*resources.Budgets{nil, {}} {
-		if st := New(ts, none).NewConn(nil); st.Replay != nil {
+		if st := New(ts, none, nil).NewConn(nil); st.Replay != nil {
 			t.Errorf("a cache built without a reply budget wires %v", st.Replay)
 		}
 	}

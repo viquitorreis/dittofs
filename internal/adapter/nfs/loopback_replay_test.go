@@ -81,7 +81,7 @@ func replaying(
 
 	d := leakChecked(t)
 	mem := d.VFS.(*memory.Service)
-	ts := tables(d)
+	ts := tables(handlers(d))
 
 	nfs3 := mutatingRow(mem)
 	nfs3.Cacheable = true
@@ -111,7 +111,7 @@ func replaying(
 		opts = append(opts, protocol.ReplayBytes(s.replayBytes))
 	}
 
-	var p core.Protocol = protocol.New(ts, d.Budgets, opts...)
+	var p core.Protocol = protocol.New(ts, d.Budgets, nil, opts...)
 	if s.wrap != nil {
 		p = s.wrap(p)
 	}

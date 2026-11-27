@@ -498,7 +498,7 @@ func TestANullRowAnswersAsTheReferenceServer(t *testing.T) {
 	d := leakChecked(t)
 	srv, err := core.NewServer(d, nfsSettings(allVersions), core.Listener{
 		Services: []string{"nfs"}, Network: "tcp",
-		Protocol: protocol.New(protocol.Tables{V4: tables(d).V4}, d.Budgets),
+		Protocol: protocol.New(protocol.Tables{V4: tables(handlers(d)).V4}, d.Budgets, nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -653,7 +653,7 @@ func TestEachTableMapsCoresRefusals(t *testing.T) {
 		compoundProc = 1
 	)
 
-	ts := tables(adapter.Deps{Budgets: adaptertest.Budgets()})
+	ts := tables(handlers(adapter.Deps{Budgets: adaptertest.Budgets()}))
 	members := ts.V4.Ops[compoundProc].Members
 	other := errors.New("an error no row names")
 	// A wrapped refusal, the error a row maps through errors.Is.
