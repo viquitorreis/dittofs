@@ -50,6 +50,8 @@ func New(t Tables, b *resources.Budgets, reg *Sessions, opts ...Option) *Protoco
 		o(p)
 	}
 
+	refuseAfterUncached(t.V4)
+
 	if b != nil && b.Reply != nil {
 		p.cache = newReplayCache(resources.NewBufPool(b.Reply), p.limit)
 	}
