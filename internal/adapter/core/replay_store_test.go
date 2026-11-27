@@ -70,7 +70,8 @@ func ledgered(t *testing.T, l *ledgerReplay) *served {
 // its PutFH before it, whose row is not Cacheable, is dropped, and a Create
 // whose handler answered ErrDelay, one the service answered with no row's
 // error (the fault), and a Create refused before its handler by its row's
-// checks are dropped, never stored (RFC 20 §4.7).
+// checks are dropped, never stored, where one answered an error its table
+// maps to a status that is no fault is stored (RFC 20 §4.7).
 func TestASingleCallIsStoredOnlyWhereACacheableRowRan(t *testing.T) {
 	adaptertest.CheckLeaks(t, nil)
 
@@ -145,19 +146,39 @@ func TestASingleCallIsStoredOnlyWhereACacheableRowRan(t *testing.T) {
 
 	s.faults.Disarm()
 
+	if s1, d1 := l.counts(); s1-s0 != 1 || d1-d0 != 7 {
+		t.Fatalf(
+			"after the faulted Create: %d stored, %d dropped; want both members dropped",
+			s1-s0, d1-d0,
+		)
+	}
+
+	s.faults.Fail(vfs.OpCreate, vfs.ErrIO)
+	s.serve(s.fhThenCreate(7, "d")...)
+
+	failed := []core.Status{testproto.StatusOK, testproto.StatusIO}
+
+	if st := s.statuses(); !slices.Equal(st, failed) {
+		t.Fatalf("the Create answered an I/O error is answered %v, want its row's status", st)
+	}
+
+	s.faults.Disarm()
+
 	s1, d1 := l.counts()
-	if s1-s0 != 1 {
+	if s1-s0 != 2 {
 		t.Errorf(
-			"the run stored %d replies, want only the successful Create's: a delay, "+
-				"a fault and a refusal before the handler are never stored",
+			"the run stored %d replies, want the successful Create's and the one answered a "+
+				"mapped error that is no fault: a delay, a fault and a refusal before the "+
+				"handler are never stored",
 			s1-s0,
 		)
 	}
 
-	if d1-d0 != 7 {
+	if d1-d0 != 8 {
 		t.Errorf(
-			"the run dropped %d calls, want seven: the refusal, the PutFH, and "+
-				"the two members of each of the three chains",
+			"the run dropped %d calls, want eight: the refusal, the lone PutFH, the PutFH "+
+				"of each of the four chains, and the two Creates the delay and the fault "+
+				"ended (1+1+4+2)",
 			d1-d0,
 		)
 	}

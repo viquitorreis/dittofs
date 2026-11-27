@@ -302,6 +302,10 @@ func (p *pipeline) Drain()                         { p.drain() }
 func (p *pipeline) Wait(ctx context.Context) error { return p.wait(ctx) }
 func (p *pipeline) Close()                         { p.close() }
 
+// SetMemberGap has a member's end run fn right after the member reads whether
+// the close has cancelled its request.
+func (p *pipeline) SetMemberGap(fn func(context.Context)) { p.memberGap = fn }
+
 // HoldStatusWait takes the connection's one status wait, as a status waiting
 // for its buffer holds it, and returns what gives it back: a holder that
 // outlasts the statuses waiting behind it.
