@@ -46,8 +46,9 @@ var ticketEnd = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // gssClock is the context table's clock, which a test moves.
 type gssClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *gssClock) Now() time.Time {
@@ -62,7 +63,19 @@ func (c *gssClock) set(t time.Time) {
 	c.mu.Unlock()
 }
 
-func (c *gssClock) advance(d time.Duration) { c.set(c.Now().Add(d)) }
+// Elapsed is the monotonic time advance has moved.
+func (c *gssClock) Elapsed() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.mono
+}
+
+func (c *gssClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mono += d
+	c.mu.Unlock()
+}
 
 // gssRows is a test table's two NFSv3 rows: GETATTR records the call its
 // handler receives, CREATE records it too and makes one Create, the name its

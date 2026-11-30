@@ -153,3 +153,6 @@ func TestRowLaysOutTheStatusAsTheStage(t *testing.T) {
 type epoch struct{}
 
 func (epoch) Now() time.Time { return time.Unix(0, 0) }
+
+// Elapsed is zero: the clock never moves.
+func (epoch) Elapsed() time.Duration { return 0 }

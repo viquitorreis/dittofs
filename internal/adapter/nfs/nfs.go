@@ -72,11 +72,20 @@ func tables(d adapter.Deps, h *v4.Handlers) protocol.Tables {
 }
 
 // hostClock is the pending table's clock and the GSS contexts': the host's.
-type hostClock struct{}
+// Its Elapsed is the host's monotonic time since the clock was made, whose
+// passing the session table's lease limiter counts.
+type hostClock struct {
+	origin time.Time
+}
 
 // Now is the host's time.
 func (hostClock) Now() time.Time {
 	return time.Now()
+}
+
+// Elapsed is the host's monotonic time since the clock was made.
+func (c hostClock) Elapsed() time.Duration {
+	return time.Since(c.origin)
 }
 
 // handlers builds NFSv4's handlers: the service its operations call, the
@@ -92,7 +101,7 @@ func (hostClock) Now() time.Time {
 // still held never come back to the budget. Add the ticker and a release at
 // Stop when core has that hook.
 func handlers(d adapter.Deps) *v4.Handlers {
-	sessions := protocol.NewSessions(d.Budgets, hostClock{}, rand.Reader)
+	sessions := protocol.NewSessions(d.Budgets, hostClock{origin: time.Now()}, rand.Reader)
 
 	return &v4.Handlers{
 		VFS:       d.VFS,

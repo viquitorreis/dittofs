@@ -13,9 +13,15 @@ import (
 	"github.com/cubbit/dittofs/pkg/vfs"
 )
 
-// Clock is the time the GSS context table reads for idle eviction and a
-// ticket's end, an input so a test drives both rather than sleeping.
-type Clock interface{ Now() time.Time }
+// Clock is the time the protocol tables read, an input so a test drives it
+// rather than sleeping. Now, which the GSS context table reads for idle
+// eviction and a ticket's end, is wall time. Elapsed, which the session
+// table's lease limiter counts, is monotonic time since the clock was made:
+// wall time can stall or jump back, and a lease interval must neither.
+type Clock interface {
+	Now() time.Time
+	Elapsed() time.Duration
+}
 
 // ponytail: the context cap and the idle timeout are constants. Make them
 // settings when a deployment's client count, or its clients' idle pattern, is

@@ -16,15 +16,23 @@ import (
 // fakeClock is the pending table's clock as a test input: the test advances
 // now instead of time passing.
 type fakeClock struct {
-	now time.Time
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *fakeClock) Now() time.Time {
 	return c.now
 }
 
+// Elapsed is the monotonic time advance has moved, which the lease limiter
+// counts.
+func (c *fakeClock) Elapsed() time.Duration {
+	return c.mono
+}
+
 func (c *fakeClock) advance(d time.Duration) {
 	c.now = c.now.Add(d)
+	c.mono += d
 }
 
 // propose holds p to s under name, refusing nothing: a test's own shorthand.

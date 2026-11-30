@@ -77,13 +77,27 @@ func (c *counter) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// clock is the pending table's time, which the test advances.
+// clock is the pending table's time, which the test advances: now is wall
+// time, mono the monotonic time the lease limiter counts.
 type clock struct {
-	now time.Time
+	now  time.Time
+	mono time.Duration
 }
 
 func (c *clock) Now() time.Time {
 	return c.now
+}
+
+// Elapsed is the monotonic time advance has moved, which the lease limiter
+// counts.
+func (c *clock) Elapsed() time.Duration {
+	return c.mono
+}
+
+// advance moves now and the monotonic time by d.
+func (c *clock) advance(d time.Duration) {
+	c.now = c.now.Add(d)
+	c.mono += d
 }
 
 // exchange is one node's EXCHANGE_ID handler over the in-memory service.
