@@ -461,10 +461,15 @@ a channel is how many requests may be in flight on it at once.
   cached whose reply exceeds the cached size is answered
   `NFS4ERR_REP_TOO_BIG_TO_CACHE` and not run (RFC 8881 §2.10.6.4).
 - A request not asked to be cached leaves only its sequence ID in the slot. A
-  retransmission of it — same slot, same sequence ID — **MUST** be answered
-  `NFS4ERR_RETRY_UNCACHED_REP`, never run again and never answered from a
-  partial reply: a part of a reply returned as if it were the whole tells the
-  client operations failed or succeeded that did neither.
+  retransmission of it (same slot, same sequence ID) **MUST** get
+  `NFS4ERR_RETRY_UNCACHED_REP` on its next operation, after a `SEQUENCE` that
+  is answered `NFS4_OK`, unless that operation is illegal (answered
+  `NFS4ERR_OP_ILLEGAL`) or its own row refuses it without running it. A
+  retransmission of a `SEQUENCE` alone is answered `NFS4_OK` alone (RFC 8881
+  §2.10.6.1.3, which forbids that status on a `SEQUENCE` that is the first
+  operation, and on an illegal second operation). It is never run again and never
+  answered from a partial reply: a part of a reply returned as if it were the
+  whole tells the client operations failed or succeeded that did neither.
 - A request a drain leaves unanswered runs none of its operations and leaves
   the slot as it was, its previous sequence ID and reply, so its
   retransmission runs again and repeats nothing
@@ -2945,7 +2950,7 @@ a name, an owner string, a principal or a client address
 | N8 | A READDIR cookie is RFC 7's 63-bit digest of the entry, valid on every node; a resume returns the entries after it; no reply ends inside a collision chain; the cookie verifier is a constant of the share. |
 | N9 | No referral or `fs_locations` names a server outside the installation. |
 | N10 | Every NFS object the adapter maps names a record another RFC owns; the adapter keeps no durable state but the opaque `Adapter` bytes of those records, reached through the service. |
-| N11 | A replayed request is answered from a whole cached reply or `NFS4ERR_RETRY_UNCACHED_REP`, never run twice on one session and never from part of a reply; a session caches at most 64 × 8 KiB. |
+| N11 | A replayed request is answered from a whole cached reply or, uncached, the operation after its `SEQUENCE` gets `NFS4ERR_RETRY_UNCACHED_REP`, the `SEQUENCE` answered `NFS4_OK`, never run twice on one session and never from part of a reply; a session caches at most 64 × 8 KiB. |
 | N12 | A stateid's `other` holds at least 64 random bits; I/O under an open or lock stateid is served only to the open's principal; I/O under a delegation stateid to any principal of the holding client, authorised afresh. |
 | N13 | A `RECLAIM_COMPLETE` closes reclaim for one (client, shard, grace instance); every failover or restart, a single node's included, opens a new instance, never a repeated one, and is signalled by `SEQ4_STATUS_RESTART_RECLAIM_NEEDED`, or to an NFSv4.0 client by `NFS4ERR_STALE_CLIENTID`. |
 | N14 | A lock request from another client recalls a read or write delegation before the lock is decided, and meanwhile is answered retry or blocked, never denied; a delegation is never a handle grant. |
@@ -3003,7 +3008,7 @@ UDP (§2.2), no courtesy clients (§5.1), no referrals (§7.4).
 | §5.2 v4.0 stateids | Over NFSv4.0, `LOCK` with an open stateid of another client's open owner; assert `NFS4ERR_BAD_STATEID`. Under Kerberos, open a file as alice, then send `READ`, `WRITE` and `SETATTR` quoting her open stateid with mallory's credential; assert `NFS4ERR_ACCESS` for each and the file unchanged. An NFSv4.1 client gets a write delegation on a file; from another machine, over NFSv4.0, `READ` quoting that delegation stateid; assert `NFS4ERR_BAD_STATEID`, no `CB_RECALL` sent, and the delegation intact: the NFSv4.1 client's next `WRITE` under it is served. Then, as the same principal over NFSv4.0, `WRITE` with that client's open stateid, `LOCK` with a new lock owner naming its client ID, and `CLOSE` and `LOCKU` of its state; assert `NFS4ERR_BAD_STATEID` for each and its open, lock and delegation intact. | v4.0 I/O authorised by the stateid alone |
 | §5.2 delegation stateid | Over NFSv4.1 under Kerberos, alice opens a file mode 0644 and gets a read delegation; from the same client, bob `READ`s under the delegation stateid: assert served. bob `WRITE`s under it: assert `NFS4ERR_ACCESS`. A second client quotes the stateid: assert `NFS4ERR_BAD_STATEID`. | delegation I/O refused for another principal of the holder, or served without authorising the caller |
 | §5.2 unguessable `other` | Open 10^4 files from one client; assert no two `other` values share their random bits and that no field of them increases with open order. | `other` built from a counter |
-| §3.1 cached reply size | `CREATE_SESSION` asking for a 1 MiB cached reply; assert 8 KiB granted. Send a `REMOVE` with `sa_cachethis` false, drop the reply, resend in the same slot and sequence; assert `NFS4ERR_RETRY_UNCACHED_REP` and the name removed once. | a partial reply replayed as complete, or an unbounded cache |
+| §3.1 cached reply size | `CREATE_SESSION` asking for a 1 MiB cached reply; assert 8 KiB granted. Send a `REMOVE` with `sa_cachethis` false, drop the reply, resend in the same slot and sequence; assert the `SEQUENCE` answered `NFS4_OK`, the `REMOVE` answered `NFS4ERR_RETRY_UNCACHED_REP`, and the name removed once. | a partial reply replayed as complete, or an unbounded cache |
 | §3.3 client record | Two nodes: `EXCHANGE_ID` on P1, then the same owner string with a new verifier on P2, then from another principal on P2; assert P2 finds the record, treats the first as a reboot and refuses the second `NFS4ERR_CLID_INUSE`. Hold a session on P1 and send `DESTROY_CLIENTID` to P2; assert `NFS4ERR_CLIENTID_BUSY`. Then `DESTROY_SESSION` on P1 and `DESTROY_CLIENTID` on P2: assert it succeeds. | client state kept per node |
 | §5.3 no v4.0 delegations | An NFSv4.0 client with a reachable callback address opens a file no one else uses, read-only and then for write; assert `OPEN_DELEGATE_NONE` both times and no connection to `r_addr`. | delegations offered over the v4.0 callback path |
 | §5.4 grace | (cluster) pynfs reboot/reclaim tests against a shard failover, not a whole-server restart; the single-node restart is the *(1 node)* reboot row. | grace tested only by restarting everything |

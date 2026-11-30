@@ -61,7 +61,7 @@ budget in each compound.
   versioned, reads and writes every field RFC 21 §11.4 lists, NLM's included;
 - over loopback through `core`, the scripted client runs `EXCHANGE_ID`, `CREATE_SESSION`,
   `SEQUENCE`, `PUTROOTFH`, `LOOKUP` and `GETATTR` on `memory.New`: S4 holds;
-- a retransmission on a session is answered its whole cached reply or `NFS4ERR_RETRY_UNCACHED_REP`,
+- a retransmission on a session is answered its whole cached reply or, uncached, the operation after its `SEQUENCE` gets `NFS4ERR_RETRY_UNCACHED_REP`,
   and never run twice; a session caches at most 64 × 8 KiB, charged to the connection-state pool;
 - a `CREATE_SESSION` replayed after the adapter restarts over the same service is answered from the
   record's bytes, with one session;
@@ -177,7 +177,7 @@ cited by number and title and not copied.
 | rule 1, independent unit tests, under `-race` ([`CLAUDE.md`, "Writing tests"](../CLAUDE.md#writing-tests)) | all | handlers on `nfsharness` over `memory.New` (kind 2), with the shared `vfstest.Mutations` record of mutating calls and `vfstest.Faults` for a service error (kind 3); the registry's lease and Pending expiry on an injected clock and its session IDs from a seeded source (kind 1); stages without a socket on header vectors; loopback rows through `core` on the scripted client. No other double |
 | rule 2, fuzz tests where relevant | T8.2, T8.5 | `FuzzClientRec` over the `Adapter`-bytes decoder, seeded with truncated, corrupt, older- and newer-version bytes, against a second decoder written in the test (R5); the header codec's `SEQUENCE` read is held to the members' table's own `SEQUENCE` decoder by `FuzzCompound`'s seeds, extended with session compounds |
 | rule 3, observability follows RFC 25 and RFC 20 §10 | T8.2, T8.4, T8.5 | no recorder in NFS code; a slot's replay hit is counted by `core` as `adapter_replay_hits_total{protocol="nfs3"}` (R37); §1.2 names the producers of the pending series; no log line or attribute carries an owner string, a principal, a session ID or a client address (RFC 25 §5.4) |
-| rule 4, profiling: leaks, allocations and contention | T8.4, T8.5, T8.7, T8.8 | every loopback test starts with `adaptertest.CheckLeaks`; the session registry is a node-wide table, so a map under a read-write mutex never held across a service call (RFC 20 §6.9), and T8.4 and T8.5 report its mutex and block profiles under 64 sessions on 64 connections, `Sessions.Get` on every compound the hot path, `Create` once per mount; RFC 20 §6.9's pipeline gate applies to T8.5 (header codec, `Route`, `Flow`) and T8.7 (`core/compound.go`, every member's `Bound` wrapped): T8.7 runs `core`'s `BenchmarkPipeline`, whose checked-in allocation count may only fall, and T8.5 extends `nfs/protocol`'s header-stage allocation test to `SEQUENCE` headers, held at E3's count, and pins the slot path with `testing.AllocsPerRun`: `Flow.Admit`, a missing `Lookup`, an uncached `Store`, a cached `Store` after its slot's first and the `SEQUENCE` member at 0, as E3 pins its `Lookup`, while T8.7 pins one wrapped `Bound` call at 0; NFS's own pipeline micro-benchmark is E16's, which then holds both. No codec gate: `SEQUENCE` is not among RFC 20 §6.10's 0-allocation messages |
+| rule 4, profiling: leaks, allocations and contention | T8.4, T8.5, T8.7, T8.8 | every loopback test starts with `adaptertest.CheckLeaks`; the session registry is a node-wide table, so a map under a read-write mutex never held across a service call (RFC 20 §6.9), and T8.4 and T8.5 report its mutex and block profiles under 64 sessions on 64 connections, `Sessions.Get` on every compound the hot path, `Create` once per mount; RFC 20 §6.9's pipeline gate applies to T8.5 (header codec, `Route`, `Flow`) and T8.7 (`core/compound.go`, every member's `Bound` wrapped): T8.7 runs `core`'s `BenchmarkPipeline`, whose checked-in allocation count may only fall, and T8.5 extends `nfs/protocol`'s header-stage allocation test to `SEQUENCE` headers, held at E3's count, and pins the slot path with `testing.AllocsPerRun`: `Flow.Admit`, a missing `Lookup`, an uncached `Store`, a cached `Store` after its slot's first at 0, and the `SEQUENCE` member at 1, its result arm (a `ponytail:`), as E3 pins its `Lookup`, while T8.7 pins one wrapped `Bound` call at 0; NFS's own pipeline micro-benchmark is E16's, which then holds both. No codec gate: `SEQUENCE` is not among RFC 20 §6.10's 0-allocation messages |
 | rule 5, public interface and internals, at the layer that consumes a value ([`CLAUDE.md`, "Verifying a change"](../CLAUDE.md#verifying-a-change)) | all | a slot granted on the `CREATE_SESSION` reply the client reads; a replay on the reply bytes and on `memory.New`'s record of one mutating call; the `Adapter` bytes on the `Record` a second adapter reads; the reply budget on the `READ` reply the client decodes |
 | rule 6, known failures shrink | none | no `pynfs`, `cthon04` or `nfstest` test runs before the cutover; their session steps are E16's |
 | rule 7, v2 ignores v1 | all | nothing from `develop`'s `v4/state` or session code; the limits are RFC 21's, the sequencing RFC 8881's |
@@ -252,10 +252,10 @@ numbered so that subtasks and tests can cite them.
 
 | # | Requirement | Kind | Source | Subtasks |
 | --- | --- | --- | --- | --- |
-| R35 | A slot keeps a reply only when the request asked (`sa_cachethis`), and then the whole reply; a request asking to be cached whose reply exceeds the cached size is `NFS4ERR_REP_TOO_BIG_TO_CACHE` and not run | MUST | RFC 21 §3.1; RFC 20 §4.3 | T8.5, T8.7 |
-| R36 | A retransmission of an uncached request, same slot and sequence ID, is `NFS4ERR_RETRY_UNCACHED_REP`, never run again and never answered from a partial reply | MUST | RFC 21 §3.1, §12 (N11) | T8.5 |
+| R35 | A slot keeps a reply only when the request asked (`sa_cachethis`), and then the whole reply; a request asking to be cached whose reply exceeds the cached size is `NFS4ERR_REP_TOO_BIG_TO_CACHE` and not run | MUST | RFC 21 §3.1; RFC 20 §4.3 | T8.5 (the keep rule), T8.7 (the too-big status) |
+| R36 | A retransmission of an uncached request, same slot and sequence ID, gets `NFS4ERR_RETRY_UNCACHED_REP` on its next operation after a `SEQUENCE` answered `NFS4_OK` (not when that operation is illegal, answered `NFS4ERR_OP_ILLEGAL`, or refused by its own row; a resent `SEQUENCE` alone is `NFS4_OK` alone), never run again and never answered from a partial reply | MUST | RFC 21 §3.1, §12 (N11) | T8.5 |
 | R37 | A retransmission of a cached request is answered its whole cached reply and never run twice on one session; `core` counts it as `adapter_replay_hits_total{protocol="nfs3"}` | MUST | RFC 21 §3.2, §11.7, §12 (N11); RFC 20 §10.1 | T8.5 |
-| R73 | A compound whose `SEQUENCE` succeeded advances its slot's sequence whether or not its reply is sent, a later member's `NFS4ERR_DELAY` or fault included, and a compound its connection's close dropped after members ran included, whose reply `core` still encodes and hands to `Replay.Store` without sending it, and a compound its connection's close cancels mid-call, the member in its handler when it ended, included, for which `core` encodes in its place a reply holding `SEQUENCE`'s `NFS4_OK` result, each earlier member's result and the cancelled member's `NFS4ERR_SERVERFAULT` result (RFC 8881 §15.1.1.6, an error that maps to no specific one), as the encode fault's below, never a `Drop` nor a head-only reply; a member that returned its own result after the cancellation — the close never reaching it — keeps that result in the stored reply (RFC 20 §6.5), and when it is `NFS4_OK` and members follow it, the next member, which never runs, is encoded `NFS4ERR_SERVERFAULT` so the results array ends on an error (RFC 8881 §16.2.3), while one returning `ErrDelay`, which ran nothing, stores `NFS4ERR_DELAY`; and a compound a member of which ran and whose reply then failed to encode included, for which `core` hands `Replay.Store` in its place a reply holding `SEQUENCE`'s `NFS4_OK` result, each earlier member's result and the failed member's `NFS4ERR_SERVERFAULT` result (RFC 8881 §2.10.6.1.3, §15.1.1.6, an error that maps to no specific one), never `Drop` and never a head-only reply; the next sequence on that slot runs, and a resend of the same sequence is the cached reply under `sa_cachethis` and `NFS4ERR_RETRY_UNCACHED_REP` without it, never run again; a `SEQUENCE` that answered an error leaves the slot as it was | MUST | RFC 8881 §2.10.6.1.3 ("has no effect on the slot processing"), §18.46.3 ("MUST still record that it executed the request"); RFC 21 §3.1; RFC 20 §6.5 | T8.5 |
+| R73 | A compound whose `SEQUENCE` succeeded advances its slot's sequence whether or not its reply is sent, a later member's `NFS4ERR_DELAY` or fault included, and a compound its connection's close dropped after members ran included, whose reply `core` still encodes and hands to `Replay.Store` without sending it, and a compound its connection's close cancels mid-call, the member in its handler when it ended, included, for which `core` encodes in its place a reply holding `SEQUENCE`'s `NFS4_OK` result, each earlier member's result and the cancelled member's `NFS4ERR_SERVERFAULT` result (RFC 8881 §15.1.1.6, an error that maps to no specific one), as the encode fault's below, never a `Drop` nor a head-only reply; a member that returned its own result after the cancellation, the close never reaching it, keeps that result in the stored reply (RFC 20 §6.5), and when it is `NFS4_OK` and members follow it, the next member, which never runs, is encoded `NFS4ERR_SERVERFAULT` so the results array ends on an error (RFC 8881 §16.2.3), while one returning `ErrDelay`, which ran nothing, stores `NFS4ERR_DELAY`; and a compound a member of which ran and whose reply then failed to encode included, for which `core` hands `Replay.Store` in its place a reply holding `SEQUENCE`'s `NFS4_OK` result, each earlier member's result and the failed member's `NFS4ERR_SERVERFAULT` result (RFC 8881 §2.10.6.1.3, §15.1.1.6, an error that maps to no specific one), never `Drop` and never a head-only reply; the next sequence on that slot runs, and a resend of the same sequence is the cached reply under `sa_cachethis` and, without it, a `SEQUENCE` answered `NFS4_OK` with `NFS4ERR_RETRY_UNCACHED_REP` on its next operation, never run again; a `SEQUENCE` that answered an error leaves the slot as it was | MUST | RFC 8881 §2.10.6.1.3 ("has no effect on the slot processing"), §18.46.3 ("MUST still record that it executed the request"); RFC 21 §3.1; RFC 20 §6.5 | T8.5 |
 | R69 | A retransmission whose caller differs from the cached request's is answered `NFS4ERR_SEQ_FALSE_RETRY` as `SEQUENCE`'s result, never the cached reply, and leaves the slot's key and reply as they were | MUST | RFC 8881 §2.10.6.1.3.1 | T8.5 |
 | R75 | A `SEQUENCE` that names a session on a connection not bound to it binds that connection to the session's fore channel when the client's record is not `SP4_MACH_CRED`; under `SP4_MACH_CRED` it is `NFS4ERR_CONN_NOT_BOUND_TO_SESSION`, binds nothing, and the client binds with `BIND_CONN_TO_SESSION` first. A closed connection is dropped from every session it was bound to | MUST | RFC 8881 §2.10.3.1 ("the connection is automatically associated with the fore channel"), §15.1.11.6, §18.46.3; RFC 20 §4.7 (a connection's `OnClose` drops its reference to each session) | T8.5, T8.9 |
 | R38 | A request a drain leaves unanswered runs none of its operations and leaves the slot as it was, its previous sequence ID and reply; a compound its connection's close drops once its `SEQUENCE` marked the slot is R73's, stored and never reverted | MUST | RFC 21 §3.1; RFC 20 §4.7 | T8.5 |
@@ -263,7 +263,7 @@ numbered so that subtasks and tests can cite them.
 | R40 | NFS's flow control is the per-connection cap of 64 on every NFS connection, with an NFSv4.1 session's slots bounding it in addition; under an ended context `Admit` takes a free place or returns at once | MUST | RFC 20 §6.3, §4.7 (`FlowControl`) | T8.5 |
 | R41 | `ErrNoSession`, `ErrNotNegotiated` and `ErrNoTree` are settled with the session table: each has a row in NFSv4's tables, without which the totality test fails; their statuses are D6's | MUST | RFC 21 §11.5 (what runs while draining, last sentence) | T8.5 |
 | R42 | §13's "§3.1, §3.2 sessions *(1 node)*" and "§3.2 reply cache"'s replay steps by the scripted client: slot use and `SEQUENCE` replay on one node, no replay run twice | test row | RFC 21 §13 | T8.8 |
-| R43 | §13's "§3.1 cached reply size": a 1 MiB cached reply asked, 8 KiB granted; an uncached `REMOVE` resent in its slot and sequence answered `NFS4ERR_RETRY_UNCACHED_REP`, the name removed once | test row | RFC 21 §13 | T8.8 |
+| R43 | §13's "§3.1 cached reply size": a 1 MiB cached reply asked, 8 KiB granted; an uncached `REMOVE` resent in its slot and sequence, its `SEQUENCE` answered `NFS4_OK` and the `REMOVE` `NFS4ERR_RETRY_UNCACHED_REP`, the name removed once | test row | RFC 21 §13 | T8.8 |
 
 **The lease and the signals**
 
@@ -435,7 +435,7 @@ reclaims themselves and stale stateids (E9); the lease owner and `Reach.Sessions
   `Unwrap`; T8.5 tests it on header vectors that name a principal and a service as `Unwrap` sets
   them, since `nfsharness`'s `r.Call` never reaches `Lookup`; the `SEQUENCE` member then checks the slot and answers
   every sequence error itself, `NFS4ERR_BADSESSION`, `NFS4ERR_BADSLOT`, `NFS4ERR_SEQ_MISORDERED`,
-  `NFS4ERR_RETRY_UNCACHED_REP`, `NFS4ERR_SEQ_FALSE_RETRY` for a retransmission from another caller,
+  `NFS4ERR_SEQ_FALSE_RETRY` for a retransmission from another caller,
   `NFS4ERR_DELAY` for a slot in use, `NFS4ERR_SEQUENCE_POS`, as its
   own result, so the reply carries `SEQUENCE`'s result as RFC 8881 §2.10.6.1 has it (from memory),
   never a status alone. On success it marks the slot's next sequence, which `Store` commits with
@@ -465,7 +465,7 @@ reclaims themselves and stale stateids (E9); the lease owner and `Reach.Sessions
   whole reply and neither calls `Drop`. The
   slot advances; under `sa_cachethis` it keeps that whole reply, so the client's resend on its new
   connection is the cached reply, as RFC 21 §3.1 has it, and without `sa_cachethis` it keeps none
-  and the resend is `NFS4ERR_RETRY_UNCACHED_REP` (R36); never are the members run twice (R73,
+  and the resend's `SEQUENCE` is `NFS4_OK` with `NFS4ERR_RETRY_UNCACHED_REP` on its next operation (R36); never are the members run twice (R73,
   R37). One RFC amendment rides this change: RFC 20 §9's A11, which never answers a cancelled
   request with a final error the service may contradict, gains the slot's exception — a compound
   whose `SEQUENCE` marked its slot must store a reply, and no answer is safe, so the cancelled
@@ -476,7 +476,7 @@ reclaims themselves and stale stateids (E9); the lease owner and `Reach.Sessions
   `SEQUENCE`'s `NFS4_OK` result, each earlier member's result and the failed member's `NFS4ERR_SERVERFAULT` result (RFC 8881 §2.10.6.1.3, §15.1.1.6, an error that maps to no specific one). `finish`'s encode fault in `pipeline.go` is not
   this case: a compound reaches it only when refused whole, before any member ran, and an NFSv3
   or SMB request is outside R73. `core` hands the reply to `Store(h, reply)`, so the slot commits its mark
-  and a resend is that reply under `sa_cachethis`, `NFS4ERR_RETRY_UNCACHED_REP` without it, and
+  and a resend is that reply under `sa_cachethis`, and without it a `SEQUENCE` answered `NFS4_OK` with `NFS4ERR_RETRY_UNCACHED_REP` on its next operation, and
   never runs the member again (R73). `Replay.Drop(h)` is left to a compound that keeps no reply,
   one ended before its `SEQUENCE` marked the slot (refused at `Route` or by a drain, or a busy
   slot's `NFS4ERR_DELAY`), as RFC 20 §4.7 has every return after `Lookup`'s miss that hands
@@ -600,14 +600,14 @@ internal/adapter/core/
   conn.go                        T8.5  the session text ConnInfo reads (Q3)
   testdata/surface/core.golden   T8.5
 internal/adapter/adaptertest/
-  flow.go, flow_test.go          T8.5  FlowConformance, run on testproto's Flow
+  flow.go, flow_test.go          T8.5  FlowConformance, run on testproto's Flow, NFS's and `core`'s default cap
 internal/node/adapters.go        T8.3  `adapterDeps` fills `Deps.Server` from the store's `Installation` and the bootstrap's node ID (Q1)
 pkg/adapter/deps.go              T8.3  the server identity (Q1); T8.9  Retry, if RFC 22's plan has not added it
 internal/node/node.go            T8.3  reads the store's `Installation` for `adapterDeps`
 pkg/openstate/clients.go         T8.3  `Clients.ByName`, the by-name read (RFC 14)
 internal/vfs/clients.go, pkg/vfs/service.go, pkg/vfs/vfstest/  T8.3  `Service.ClientByName` (RFC 17), its op and the in-memory service's
 internal/adapter/nfs/
-  nfs.go                         T8.1  Handlers.Callbacks; T8.3  the server identity; T8.4  the registry to protocol.New
+  nfs.go                         T8.1  Handlers.Callbacks; T8.3  the server identity; T8.4  the registry; T8.5  its hand-over to protocol.New
   callbacks.go, callbacks_test.go T8.1
   wire/
     clientrec.go                 T8.2  ClientRec, its two arms, AppendClientRec, DecodeClientRec
@@ -618,6 +618,7 @@ internal/adapter/nfs/
     sessions.go                  T8.3  Sessions, Pending; T8.4  Session, Channel, BackChannel, create and end; T8.6  renewal
     flow.go                      T8.5  NFS's Flow
     replay.go                    T8.5  a slot's lookup and store beside E3's cache
+    uncached.go                  T8.5  `ErrRetryUncached`, `refuseAfterUncached` (`State.Uncached` is in `state.go`): the status on the operation after `SEQUENCE`
     stages.go                    T8.5  the header reads SEQUENCE; Route sets Session, Client, the session level
   ops/v4/
     exchange_id.go               T8.3
@@ -873,7 +874,7 @@ internal/adapter/nfs/
     `SEQUENCE` reply (R71); the grants of R21 to R25 with RFC 21
     §3.1's two `ponytail:` notes; the back channel's security (D11) and, under
     `CONN_BACK_CHAN`, `Bind` and then `Connect` again before the reply; drain role none. `nfs.go` builds the registry
-    and hands it to `protocol.New` and the handlers. T8.1's `Revoked` arm for `RevokedLeaseExpired`
+    and hands it to the handlers (T8.5 hands it to `protocol.New`). T8.1's `Revoked` arm for `RevokedLeaseExpired`
     calling `EndClient`. The connection's list of the sessions it is bound to, under the
     connection's own mutex (D5): `CREATE_SESSION` binds its connection to the new session's fore
     channel through it, binding nothing once the list is closed, the first step of T8.5's
@@ -992,7 +993,7 @@ internal/adapter/nfs/
     grant whatever `sa_highest_slotid` says (D8), the session level raised; drain role context. The rows of `ErrNoSession`, `ErrNotNegotiated` and
     `ErrNoTree` (D6).
   - `adaptertest/flow.go`: `func FlowConformance(t *testing.T, newFlow func() core.FlowControl, h
-    core.Header)`, run on `testproto`'s `Flow` and NFS's.
+    core.Header, capacity int)`, `capacity` 0 meaning no cap (`testproto`'s credit flow) and 64 for NFS's flow, run on `testproto`'s `Flow`, NFS's and `core`'s default cap (`core.NewCapped`).
   - `core`: the session text `ConnInfo` reads, set by NFS when a connection binds (Q3).
   - Nothing in `nfsharness`: it runs one member on the `protocol.State` and `r.Call` the test
     builds and checks no needs (E2's D2, D4), so it has no compound to put a `SEQUENCE` in front of,
@@ -1008,7 +1009,7 @@ internal/adapter/nfs/
   - A `SEQUENCE` with `sa_cachethis` whose compound ran is answered on resend, on another
     connection of the session, with the same bytes, the service called once and
     `adapter_replay_hits_total{protocol="nfs3"}` up by one.
-  - Without `sa_cachethis`, the resend is `NFS4ERR_RETRY_UNCACHED_REP` and runs nothing.
+  - Without `sa_cachethis`, the resend's `SEQUENCE` is `NFS4_OK`, its next operation is `NFS4ERR_RETRY_UNCACHED_REP`, and nothing runs.
   - `SEQUENCE, PUTROOTFH, GETATTR` without `sa_cachethis`, then the next sequence on the same slot,
     is answered `NFS4_OK` with its `GETATTR`; so is the next sequence after a compound under
     `sa_cachethis` whose `GETATTR` answered `NFS4ERR_DELAY`, whose resend is that stored reply.
@@ -1054,7 +1055,7 @@ internal/adapter/nfs/
     the same slot and sequence on a new connection, is answered the reply `core` encoded and stored
     unsent, `CREATE`'s result in it, and `vfstest.Mutations` holds exactly one creating call
     across the two; the next sequence on that slot runs. The same without `sa_cachethis` is
-    `NFS4ERR_RETRY_UNCACHED_REP`, one creating call, and the next sequence runs.
+    `NFS4_OK` for the `SEQUENCE` and `NFS4ERR_RETRY_UNCACHED_REP` for the `CREATE`, one creating call, and the next sequence runs.
   - `SEQUENCE, CREATE` under `sa_cachethis` whose `CREATE` runs and whose reply fails to encode is
     answered a reply whose results array holds `SEQUENCE`'s `NFS4_OK`, `sr_sequenceid` equal to
     `sa_sequenceid`, and `CREATE`'s `NFS4ERR_SERVERFAULT`; its resend in the same slot and
@@ -1062,10 +1063,14 @@ internal/adapter/nfs/
     two.
   - A `PUTROOTFH` before any `SEQUENCE` at minor version 1 is `NFS4ERR_OP_NOT_IN_SESSION`; at 0 it
     runs, both through `core`'s compound runner on a compound the test encodes, no socket.
-  - `FlowConformance` passes for both flows.
+  - `FlowConformance` passes for all three flows.
+  - A resent uncached request whose operation after `SEQUENCE` is illegal is `NFS4ERR_OP_ILLEGAL`,
+    never `NFS4ERR_RETRY_UNCACHED_REP`; a resent `SEQUENCE` alone is `NFS4_OK` alone; a second
+    `SEQUENCE` is `NFS4ERR_SEQUENCE_POS` (RFC 8881 §2.10.6.1.3).
   - The header-stage allocation test, extended to `SEQUENCE` headers, holds E3's count;
     `Flow.Admit`, a missing `Lookup`, an uncached `Store`, a cached `Store` after its slot's first
-    and the `SEQUENCE` member allocate 0 under `testing.AllocsPerRun`.
+    allocate 0 under `testing.AllocsPerRun`, and the `SEQUENCE` member allocates 1: its result arm,
+    a `ponytail:`, since the generated codec takes a pointer to it.
 - **Tests:** at the stages and the `SEQUENCE` member, through `nfsharness` and on header vectors
   without a socket: the cached and uncached resends, with `vfstest.Mutations` counting one call
   (catch a replay run twice, R37, or answered from a partial reply, R36); the resend held
@@ -1075,8 +1080,8 @@ internal/adapter/nfs/
   commits a mark its request did not make, D5, Q7); the uncached compound and the delayed
   cached one, each followed by the next sequence, through `core`'s compound runner, the delay from
   `vfstest.Faults` (catch the `SEQUENCE` row left uncacheable, so `core` skips `Store` and the next
-  request is `NFS4ERR_SEQ_MISORDERED`, R73); the four sequence errors
-  against golden replies (catch an error answered as a status alone, D5); a drain started between
+  request is `NFS4ERR_SEQ_MISORDERED`, R73); the sequence errors (`BADSESSION`, `BADSLOT`,
+  `SEQ_MISORDERED`, `SEQ_FALSE_RETRY`, `DELAY`, `SEQUENCE_POS`) against golden replies (catch an error answered as a status alone, D5); a drain started between
   `Admit` and the member, by `core`'s drain on the test server, then its retransmission (catches a
   slot advanced by an unanswered request, or left in flight so its resend is `NFS4ERR_DELAY`
   forever, R38); `SEQUENCE, CREATE`, its connection closed while a `vfstest.Faults` gate holds
@@ -1085,7 +1090,7 @@ internal/adapter/nfs/
   decoded, and once without, `vfstest.Mutations` counting exactly one creating call each time
   (catches a dropped compound's mark reverted, so the resend creates again and answers
   `NFS4ERR_EXIST`, R73, R37, a dropped compound's reply not stored, so a cached request is answered
-  `NFS4ERR_RETRY_UNCACHED_REP` against RFC 21 §3.1, R35, or its slot left in flight, R38);
+  `NFS4ERR_RETRY_UNCACHED_REP` on its `CREATE` against RFC 21 §3.1, R35, or its slot left in flight, R38);
   `SEQUENCE, CREATE` under `sa_cachethis` through `core`'s compound runner, `CREATE`'s encode failed
   by `core`'s hook once it ran, then the same slot and sequence resent, the reply and the resend's reply each decoded, the results array asserted to hold `SEQUENCE`'s `NFS4_OK` and `CREATE`'s `NFS4ERR_SERVERFAULT` (catches a head-only reply, after which the client keeps its slot sequence and resends forever, R73), and
   `vfstest.Mutations` counting exactly one creating call (catches an encode fault ended in `Drop`,
