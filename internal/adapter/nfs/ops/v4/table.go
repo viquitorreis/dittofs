@@ -16,9 +16,10 @@ const (
 	opLast    = 75    // OP_REMOVEXATTR
 	opIllegal = 10044 // OP_ILLEGAL
 
-	opExchangeID    = 42 // OP_EXCHANGE_ID
-	opCreateSession = 43 // OP_CREATE_SESSION
-	opSequence      = 53 // OP_SEQUENCE
+	opExchangeID      = 42 // OP_EXCHANGE_ID
+	opCreateSession   = 43 // OP_CREATE_SESSION
+	opSequence        = 53 // OP_SEQUENCE
+	opReclaimComplete = 58 // OP_RECLAIM_COMPLETE
 )
 
 // lastMinor is the highest minor version the table serves: NFSv4.2.
@@ -67,7 +68,23 @@ func Table(h *Handlers) *core.OpTable {
 	sequence.Versions = core.Range{First: 1, Last: lastMinor}
 	sequence.Cacheable = true
 	sequence.Role = core.RoleContext
-	members := core.NewOpTable(memberErrors(), false, illegal, exchangeID, createSession, sequence)
+	reclaimComplete := core.Row[reclaimCompleteArgs, reclaimCompleteRes](
+		opReclaimComplete,
+		"RECLAIM_COMPLETE",
+		core.NeedsSession,
+		h.ReclaimComplete,
+	)
+	reclaimComplete.Versions = core.Range{First: 1, Last: lastMinor}
+	reclaimComplete.Cacheable = true
+	members := core.NewOpTable(
+		memberErrors(),
+		false,
+		illegal,
+		exchangeID,
+		createSession,
+		sequence,
+		reclaimComplete,
+	)
 	members.ReadOp, members.EncodeResult = readOp, encodeResult
 	t := core.NewOpTable(compoundErrors(), false, nullRow, &core.Op{
 		Code:       wire.ProcCompound,

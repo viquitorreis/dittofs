@@ -32,10 +32,11 @@ import (
 // section 18, and one that answers a delay, at a code no row of the members'
 // table holds.
 const (
-	procCompound = 1
-	opSequence   = 53
-	opGetattr    = 4
-	opDelay      = 999
+	procCompound      = 1
+	opSequence        = 53
+	opGetattr         = 4
+	opReclaimComplete = 58
+	opDelay           = 999
 )
 
 // replayShape is what a replay test may change in the server it is given: its
@@ -1495,14 +1496,19 @@ func TestACompoundStartsAtItsMinorVersionsLevel(t *testing.T) {
 		name  string
 		minor uint32
 		code  uint32
+		body  []byte // the member's own words after its code, its true arguments
 		want  uint32
 	}{
-		{"1 needing a session", 1, needsSession, notInSession},
-		{"0 needing a session", 0, needsSession, 0},
-		{"1 needing a tree", 1, needsTree, notInSession},
-		{"0 needing a tree", 0, needsTree, fault},
+		{"1 needing a session", 1, needsSession, nil, notInSession},
+		{"0 needing a session", 0, needsSession, nil, 0},
+		{"1 needing a tree", 1, needsTree, nil, notInSession},
+		{"0 needing a tree", 0, needsTree, nil, fault},
+		{"1 reclaim complete", 1, opReclaimComplete, words(0), notInSession},
 	} {
-		rep, err := c.Do(within(t), compoundCall(tc.minor, tc.code))
+		call := compoundCall(tc.minor, tc.code)
+		call.Args = append(call.Args, tc.body...)
+
+		rep, err := c.Do(within(t), call)
 		if err != nil {
 			t.Fatal(err)
 		}

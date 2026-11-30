@@ -566,6 +566,24 @@ func (s *Sessions) Get(id SessionID) (*Session, bool) {
 	return sess, ok
 }
 
+// ByRef is the client's session the pair names, which the two stages lay on a
+// request as the session its SEQUENCE ran: client and session reference, the
+// pair a member's call is due, never an id alone, since references live only
+// while the client's sessions do. nil: the pair names nothing this node holds.
+func (s *Sessions) ByRef(cl vfs.ClientID, ref vfs.SessionRef) *Session {
+	s.mu.Lock()
+
+	defer s.mu.Unlock()
+
+	for _, sess := range s.byClient[cl] {
+		if sess.Ref == ref {
+			return sess
+		}
+	}
+
+	return nil
+}
+
 // Holds reports whether the node holds a session of cl: the decision a
 // client's first and last session are made under.
 func (s *Sessions) Holds(cl vfs.ClientID) bool {

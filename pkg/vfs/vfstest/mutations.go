@@ -35,6 +35,7 @@ type Mutation struct {
 	Owner   vfs.LockOwner  // the lock owner of Lock, Unlock, CancelLock and ReleaseLockOwner
 	Range   vfs.ByteRange  // CancelLock's waiter is its Open, Owner and Range
 	Watch   vfs.WatchID    // Unwatch's waiter
+	Refs    []vfs.GraceRef // the grace instances ReclaimComplete named
 
 	// The answer, set when the call returns.
 	Err error
@@ -143,7 +144,7 @@ func (rec *Mutations) Destroy(ctx context.Context, c vfs.Call, cl vfs.ClientID) 
 }
 
 func (rec *Mutations) ReclaimComplete(ctx context.Context, c vfs.Call, cl vfs.ClientID, shown []vfs.GraceRef) (err error) {
-	defer rec.start(Mutation{Op: vfs.OpReclaimComplete, Client: cl})(&err)
+	defer rec.start(Mutation{Op: vfs.OpReclaimComplete, Client: cl, Refs: shown})(&err)
 	return rec.s.ReclaimComplete(ctx, c, cl, shown)
 }
 

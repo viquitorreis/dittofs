@@ -94,6 +94,7 @@ const (
 	NFS4ErrOpIllegal         uint32 = 10044 // NFS4ERR_OP_ILLEGAL
 	NFS4ErrBadSession        uint32 = 10052 // NFS4ERR_BADSESSION
 	NFS4ErrBadSlot           uint32 = 10053 // NFS4ERR_BADSLOT
+	NFS4ErrCompleteAlready   uint32 = 10054 // NFS4ERR_COMPLETE_ALREADY
 	NFS4ErrConnNotBound      uint32 = 10055 // NFS4ERR_CONN_NOT_BOUND_TO_SESSION
 	NFS4ErrSeqMisordered     uint32 = 10063 // NFS4ERR_SEQ_MISORDERED
 	NFS4ErrSequencePos       uint32 = 10064 // NFS4ERR_SEQUENCE_POS
@@ -104,6 +105,7 @@ const (
 	NFS4ErrClientIDBusy      uint32 = 10074 // NFS4ERR_CLIENTID_BUSY
 	NFS4ErrSeqFalseRetry     uint32 = 10076 // NFS4ERR_SEQ_FALSE_RETRY
 	NFS4ErrEncrAlgUnsupp     uint32 = 10079 // NFS4ERR_ENCR_ALG_UNSUPP
+	NFS4ErrWrongCred         uint32 = 10082 // NFS4ERR_WRONG_CRED
 )
 
 // The message types, reply states, accept states, reject states, auth stats

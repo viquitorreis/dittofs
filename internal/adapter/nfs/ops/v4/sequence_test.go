@@ -36,6 +36,11 @@ type seqNode struct {
 	pool    *resources.Budget
 	call    vfs.Call
 	foreign *resources.Buf // the buffer of a request that is not the one under test
+
+	// cl and seq are the confirmed client and the sequence ID of its record,
+	// for the second session a test makes of the same client.
+	cl  vfs.ClientID
+	seq uint32
 }
 
 // newSeqNode confirms a client and makes its session of slots fore slots: under
@@ -80,6 +85,7 @@ func newSeqNodeClock(t *testing.T, slots uint32, protect bool, clk protocol.Cloc
 	}
 
 	s.sess = sess
+	s.cl, s.seq = cl, seq
 
 	return s
 }

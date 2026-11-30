@@ -1,9 +1,12 @@
 package nfs
 
 import (
+	"encoding/binary"
 	"testing"
 
 	"github.com/cubbit/dittofs/internal/adapter/adaptertest"
+	"github.com/cubbit/dittofs/internal/adapter/adaptertest/nfsclient"
+	"github.com/cubbit/dittofs/internal/adapter/core"
 	"github.com/cubbit/dittofs/internal/adapter/nfs/protocol"
 	"github.com/cubbit/dittofs/pkg/adapter"
 	"github.com/cubbit/dittofs/pkg/vfs"
@@ -122,5 +125,87 @@ func TestRevokedLeaseExpiryEndsTheClientsSessions(t *testing.T) {
 			h.Sessions.EndClient(7)
 			h.Sessions.EndClient(9)
 		})
+	}
+}
+
+// A SEQUENCE a client sends after its lease expired is answered BADSESSION,
+// through the whole stack: the revocation the engine sent the node's callbacks
+// value ended the client's sessions, so no expired session is served, no
+// courtesy window (RFC 21 section 3.1). The test wires the stack the way
+// nfs.New does, without the checks that constructor runs on the dependencies
+// it is given: the handlers, the tables built on them, and the protocol over
+// a server the socket serves.
+func TestSequenceAnswersBadSessionAfterTheCallbacksEndedTheLease(t *testing.T) {
+	d := leakChecked(t)
+	h := handlers(d)
+	ts := tables(d, h)
+
+	srv, err := core.NewServer(d, nfsSettings(only4), core.Listener{
+		Services: []string{"nfs"},
+		Network:  "tcp",
+		Protocol: protocol.New(ts, d.Budgets, h.Sessions, hostClock{}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start(t, srv)
+
+	c := client(t, srv.Addrs()[adapter.Socket{Service: "nfs", Network: "tcp"}][0])
+
+	rep, err := c.Do(within(t), exchangeIDCall(t, 100))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cl := binary.BigEndian.Uint64(rep.Body[replyClientID:])
+	seq := binary.BigEndian.Uint32(rep.Body[replySeqID:])
+
+	rep, err = c.Do(within(t), createSessionCall(100, cl, seq))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := binary.BigEndian.Uint32(rep.Body[replyOpStatus:]); got != 0 {
+		t.Fatalf("CREATE_SESSION answered %d, want NFS4_OK", got)
+	}
+
+	sess := append([]byte(nil), rep.Body[replySession:replySession+16]...)
+
+	// a SEQUENCE over the session: its ID, the sequence ID on slot 0, and the
+	// reply's status is the member's own.
+	sequence := func(seqid uint32) uint32 {
+		t.Helper()
+
+		args := append(words(0, 1, 1, opSequence), sess...)
+		args = append(args, words(seqid, 0, 0, 0)...)
+
+		rep, err := c.Do(within(t), nfsclient.Call{
+			Prog: progNFS,
+			Vers: 4,
+			Proc: 1,
+			Cred: nfsclient.AuthSys(100, 100),
+			Args: args,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return binary.BigEndian.Uint32(rep.Body[replyOpStatus:])
+	}
+
+	if got := sequence(1); got != 0 {
+		t.Fatalf("the SEQUENCE before the lease ended answered %d, want NFS4_OK", got)
+	}
+
+	h.Callbacks(vfs.ClientID(cl), vfs.ProtocolNFSv4).Revoked(
+		t.Context(),
+		vfs.Revocation{Client: vfs.ClientID(cl), Reason: vfs.RevokedLeaseExpired},
+	)
+
+	// the next SEQUENCE over the ended session: the reply's refusal is the
+	// member's own.
+	if got := sequence(2); got != 10052 {
+		t.Errorf("the SEQUENCE after the lease ended answered %d, want 10052, BADSESSION", got)
 	}
 }
