@@ -22,6 +22,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/metrics"
 	"github.com/cubbit/dittofs/pkg/resources"
 	"github.com/cubbit/dittofs/pkg/vfs"
+	"github.com/cubbit/dittofs/pkg/vfs/vfstest"
 	"github.com/cubbit/dittofs/pkg/vfs/vfstest/memory"
 )
 
@@ -422,20 +423,34 @@ func settled(t *testing.T, m *metrics.Registry, base float64) {
 }
 
 // wantCreates fails t unless the service's Mutations record holds n Creates
-// and nothing else.
+// and nothing else beside the calls that belong to the harness and the lease
+// rather than to the member counted: the client a session is made under
+// connects first (OpConnect), and its first SEQUENCE claims the lease's
+// renewal (OpRenew). No other call is exempt: a Write from a member, or a
+// second Create beyond n, still fails both checks.
 func wantCreates(t *testing.T, name string, mem *memory.Service, n int) {
 	t.Helper()
 
 	ops := mem.Ops()
-	if len(ops) != n {
-		t.Errorf("%s: the service served %v, want %d Creates", name, ops, n)
+
+	kept := make([]vfs.Op, 0, len(ops))
+	for _, op := range ops {
+		if op == vfs.OpConnect || op == vfs.OpRenew {
+			continue
+		}
+
+		kept = append(kept, op)
+	}
+
+	if len(kept) != n {
+		t.Errorf("%s: the service served %v, want %d Creates", name, kept, n)
 
 		return
 	}
 
-	for _, op := range ops {
+	for _, op := range kept {
 		if op != vfs.OpCreate {
-			t.Errorf("%s: the service served %v, want Creates alone", name, ops)
+			t.Errorf("%s: the service served %v, want Creates alone", name, kept)
 		}
 	}
 }
@@ -1581,19 +1596,51 @@ func sequenceStatus(t *testing.T, rep nfsclient.Reply) uint32 {
 	return binary.BigEndian.Uint32(rep.Body[16:])
 }
 
-// newSession is a session of two fore slots on the node's sessions.
-func newSession(t *testing.T, reg *protocol.Sessions) *protocol.Session {
+// recoverStatus is the recovery kind of an NFSv4.1 client, whose loss of state
+// is told it by a status: the open state's own RecoverStatus, which pkg/vfs
+// does not export by name and the exchange_id tests pin by value.
+const recoverStatus vfs.RecoveryKind = 1
+
+// newSession is a session of two fore slots on the node's sessions, under a
+// client the service holds.
+func newSession(t *testing.T, mem *memory.Service, reg *protocol.Sessions) *protocol.Session {
 	t.Helper()
 
-	return newSessionUnder(t, reg, false)
+	return newSessionUnder(t, mem, reg, false)
 }
 
 // newSessionUnder is newSession, whose client's record is SP4_MACH_CRED where
-// protect is set.
-func newSessionUnder(t *testing.T, reg *protocol.Sessions, protect bool) *protocol.Session {
+// protect is set. The client is one the memory service holds, connected here
+// before the session is made, so the lease the session's first SEQUENCE
+// renews is a real one: a session whose client ID the service never answered
+// would be ended at that renewal as stale.
+func newSessionUnder(
+	t *testing.T, mem *memory.Service, reg *protocol.Sessions, protect bool,
+) *protocol.Session {
 	t.Helper()
 
-	sess, err := reg.Create(1, protocol.Spec{Protect: protect, Fore: protocol.Channel{
+	call := mem.Admin()
+
+	info := vfs.ClientInfo{
+		Protocol: vfs.ProtocolNFSv4,
+		Name:     []byte("loopback"),
+		Boot:     [8]byte{'l', 'o', 'o', 'p', 'b', 'a', 'c', 'k'},
+		Recovery: recoverStatus,
+	}
+
+	p, err := mem.Propose(context.Background(), call, info)
+	if err != nil {
+		t.Fatalf("the loopback client's proposal: %v", err)
+	}
+
+	info.Proposal = &p
+
+	cl, _, err := mem.Connect(context.Background(), call, info, &vfstest.Callbacks{})
+	if err != nil {
+		t.Fatalf("the loopback client's connect: %v", err)
+	}
+
+	sess, err := reg.Create(cl, protocol.Spec{Protect: protect, Fore: protocol.Channel{
 		Slots: 2, MaxRequest: 1 << 20, MaxResponse: 1 << 20, MaxCached: 4096, MaxOps: 8,
 	}})
 	if err != nil {
@@ -1614,7 +1661,7 @@ func TestASlotMovesOnAfterACachedAndAnUncachedSequence(t *testing.T) {
 	var reg *protocol.Sessions
 
 	mem, d, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 	c1, c2 := client(t, addr), client(t, addr)
 
@@ -1679,8 +1726,8 @@ func TestASlotMovesOnAfterACachedAndAnUncachedSequence(t *testing.T) {
 func TestAReplayedSequenceBindsItsConnection(t *testing.T) {
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-	sess := newSession(t, reg)
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 	c1, c2 := client(t, addr), client(t, addr)
 
@@ -1720,7 +1767,7 @@ func TestAResentSequenceIsClosedForAHeldReplyPool(t *testing.T) {
 	var reg *protocol.Sessions
 
 	mem, d, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 	c1 := client(t, addr)
 
@@ -1788,7 +1835,7 @@ func TestACompoundCancelledByItsConnectionIsStoredInItsSlot(t *testing.T) {
 
 				reg = s.reg
 			})
-			sess := newSession(t, reg)
+			sess := newSession(t, mem, reg)
 			addr := serving(t, srv)
 			c1 := client(t, addr)
 			base := inFlight(t, d.Metrics)
@@ -1871,7 +1918,7 @@ func TestACompoundWhoseMemberAnswersTheClosesCancelIsStoredInItsSlot(t *testing.
 
 		reg = s.reg
 	})
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 	c1 := client(t, addr)
 	base := inFlight(t, d.Metrics)
@@ -1969,7 +2016,7 @@ func TestARetryOfAnUncachedRequestIsAnsweredSequenceOKThenRetryUncached(t *testi
 			var reg *protocol.Sessions
 
 			mem, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-			sess := newSession(t, reg)
+			sess := newSession(t, mem, reg)
 			c := client(t, serving(t, srv))
 
 			xid := uint32(41)
@@ -2058,11 +2105,11 @@ func TestASequenceOnAClosingConnectionBindsNothing(t *testing.T) {
 
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) {
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) {
 		reg = s.reg
 		s.wrap = func(p core.Protocol) core.Protocol { return closingProtocol{p} }
 	})
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	c := client(t, serving(t, srv))
 
 	rep, err := c.Do(within(t), sessionCall(sess, 1, 0, false))
@@ -2093,8 +2140,8 @@ func TestARefusedSequenceLeavesItsSlot(t *testing.T) {
 
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-	sess := newSessionUnder(t, reg, true)
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
+	sess := newSessionUnder(t, mem, reg, true)
 	c := client(t, serving(t, srv))
 
 	for range 2 {
@@ -2126,12 +2173,12 @@ func TestAClosedConnectionLeavesItsSessionsForeChannel(t *testing.T) {
 
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) {
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) {
 		reg = s.reg
 		// 64 connections hold their buffers.
 		s.budgets.Connection = resources.NewBudget("connection", 16<<20)
 	})
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 
 	clients := make([]*nfsclient.Client, conns)
@@ -2198,13 +2245,13 @@ func TestASlotBeyondTheTableIsRefusedWithoutHarm(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%#x", tc.name, slot), func(t *testing.T) {
 				var reg *protocol.Sessions
 
-				_, _, srv := replaying(t, allVersions, func(s *replayShape) {
+				mem, _, srv := replaying(t, allVersions, func(s *replayShape) {
 					reg = s.reg
 					if tc.closing {
 						s.wrap = func(p core.Protocol) core.Protocol { return closingProtocol{p} }
 					}
 				})
-				sess := newSessionUnder(t, reg, tc.protect)
+				sess := newSessionUnder(t, mem, reg, tc.protect)
 				c := client(t, serving(t, srv))
 
 				for range 2 {
@@ -2239,7 +2286,7 @@ func TestSequenceIsServedWhileTheServerDrains(t *testing.T) {
 
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) {
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) {
 		reg = s.reg
 		row := core.Row[void, void](opBlock, "block", core.NeedsNothing,
 			func(ctx context.Context, _ *core.Request, _ void) (void, error) {
@@ -2255,7 +2302,7 @@ func TestSequenceIsServedWhileTheServerDrains(t *testing.T) {
 		row.Versions = core.Range{First: 0, Last: 2}
 		s.member(opBlock, row)
 	})
-	sess := newSession(t, reg)
+	sess := newSession(t, mem, reg)
 	addr := serving(t, srv)
 	c, running := client(t, addr), client(t, addr)
 
@@ -2310,8 +2357,8 @@ func TestASecondSequenceInTheRetryOfAnUncachedRequestIsMisplaced(t *testing.T) {
 
 	var reg *protocol.Sessions
 
-	_, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
-	sess := newSession(t, reg)
+	mem, _, srv := replaying(t, allVersions, func(s *replayShape) { reg = s.reg })
+	sess := newSession(t, mem, reg)
 	c := client(t, serving(t, srv))
 
 	call := sessionCall(sess, 1, 0, false)
