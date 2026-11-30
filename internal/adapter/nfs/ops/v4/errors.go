@@ -40,6 +40,9 @@ var (
 	errFalseRetry   = errors.New("nfs4: a retry under another caller than the request it repeats")
 	errSequencePos  = errors.New("nfs4: SEQUENCE past the first operation")
 	errConnNotBound = errors.New("nfs4: a connection not bound to the session")
+
+	errTooManyOps       = errors.New("nfs4: more operations than the session's fore channel grants")
+	errRepTooBigToCache = errors.New("nfs4: a reply that does not fit the slot's cached size")
 )
 
 // minor40 is NFSv4.0 alone.
@@ -138,6 +141,9 @@ func memberErrors() *core.ErrorTable {
 		},
 		core.ErrorRow{Err: errSequencePos, Status: core.Status(wire.NFS4ErrSequencePos)},
 		core.ErrorRow{Err: errConnNotBound, Status: core.Status(wire.NFS4ErrConnNotBound)},
+		core.ErrorRow{Err: core.ErrReplyTooBig, Status: core.Status(wire.NFS4ErrRepTooBig)},
+		core.ErrorRow{Err: errRepTooBigToCache, Status: core.Status(wire.NFS4ErrRepTooBigToCache)},
+		core.ErrorRow{Err: errTooManyOps, Status: core.Status(wire.NFS4ErrTooManyOps)},
 		core.ErrorRow{Err: core.ErrNoSession, Status: core.Status(wire.NFS4ErrOpNotInSession)},
 		core.ErrorRow{Err: core.ErrNotNegotiated, Status: core.Status(wire.NFS4ErrServerFault)},
 		core.ErrorRow{Err: core.ErrNoTree, Status: core.Status(wire.NFS4ErrServerFault)},

@@ -703,6 +703,7 @@ func TestEachTableMapsCoresRefusals(t *testing.T) {
 			nil, 0, opIllegal, false,
 		},
 		{"an NFSv4 member's fault", members, other, nil, 1, serverFault, false},
+		{"an NFSv4 member's reply too big", members, core.ErrReplyTooBig, nil, 1, repTooBig, false},
 		{"an NFSv4 member's not last", members, core.ErrNotLast, nil, 1, serverFault, false},
 		{
 			"an NFSv4 member's too many pending", members, core.ErrTooManyPending,

@@ -62,3 +62,25 @@ func TestMovedOpsAreEveryOperationThatReadsTheCurrentFilehandle(t *testing.T) {
 		}
 	}
 }
+
+// The refusals the reply budget raises each answer their own status as a
+// member's result: a reply past the session's grant NFS4ERR_REP_TOO_BIG, one
+// past the slot's cached size NFS4ERR_REP_TOO_BIG_TO_CACHE and a COMPOUND of
+// more operations than the session granted NFS4ERR_TOO_MANY_OPS (RFC 8881
+// section 15.1.3).
+func TestTheBudgetRefusalsHaveTheirStatus(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want uint32
+	}{
+		{"a reply past the grant", core.ErrReplyTooBig, 10066},
+		{"a reply past the cached size", errRepTooBigToCache, 10067},
+		{"more operations than granted", errTooManyOps, 10070},
+	} {
+		s, reply, _ := memberErrors().Map(c.err, &core.Op{Code: opSequence}, 1)
+		if !reply || uint32(s) != c.want {
+			t.Errorf("%s answers status %d, reply %v; want status %d", c.name, s, reply, c.want)
+		}
+	}
+}

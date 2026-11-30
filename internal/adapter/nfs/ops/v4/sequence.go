@@ -5,6 +5,7 @@ import (
 
 	"github.com/cubbit/dittofs/internal/adapter/core"
 	"github.com/cubbit/dittofs/internal/adapter/nfs/protocol"
+	"github.com/cubbit/dittofs/internal/adapter/nfs/wire"
 	"github.com/cubbit/dittofs/pkg/vfs"
 )
 
@@ -16,6 +17,10 @@ type sequenceArgs struct {
 	HighestSlot uint32
 	CacheThis   bool
 }
+
+// sequenceResultLen is SEQUENCE's result when it succeeds: its head and the
+// 36 bytes of SEQUENCE4resok (RFC 8881 section 18.46.1).
+const sequenceResultLen = wire.ResultHeadLen + 36
 
 // sequenceRes is SEQUENCE4res past its status.
 type sequenceRes struct {
@@ -113,6 +118,42 @@ func (h *Handlers) Sequence(
 		// A busy slot, or a retry whose reply the cache answers before the
 		// member runs: seen here, the request was not admitted for its slot.
 		return sequenceRes{}, &vfs.Delay{Cause: vfs.DelayConflict}
+	}
+
+	// decision: the three refusals come after the slot's verdict and free the
+	// mark it gave, like a connection not bound, so the cache stores nothing in
+	// the slot and the client's resend, once it fits, runs (RFC 8881 section
+	// 2.10.6.1.2). A reply refused here is one the session could not carry.
+	own := st.ReplyHead + sequenceResultLen
+
+	// A member the budget refuses still writes its result head, nfs_resop4's
+	// operation and status, which no member's debit paid for, so a COMPOUND of
+	// more than SEQUENCE keeps one head in reserve and the reply never passes
+	// the grant. SEQUENCE answers for itself when even that does not fit.
+	if st.SeqOps > 1 {
+		own += wire.ResultHeadLen
+	}
+
+	switch {
+	case st.SeqOps > sess.Fore.MaxOps:
+		sess.Release(a.SlotID, st.SeqOwner)
+
+		return sequenceRes{}, errTooManyOps
+	case own > int(sess.Fore.MaxResponse):
+		// RFC 8881 section 2.10.6.4 lets a replier answer SEQUENCE
+		// NFS4ERR_REP_TOO_BIG, so no budget is stored negative.
+		sess.Release(a.SlotID, st.SeqOwner)
+
+		return sequenceRes{}, core.ErrReplyTooBig
+	case a.CacheThis && own > int(sess.Fore.MaxCached):
+		sess.Release(a.SlotID, st.SeqOwner)
+
+		return sequenceRes{}, errRepTooBigToCache
+	}
+
+	st.MaxReply, st.Budgeted = int(sess.Fore.MaxResponse)-own, true
+	if a.CacheThis {
+		st.Cached, st.MaxCached = true, int(sess.Fore.MaxCached)-own
 	}
 
 	r.Level = r.Level&core.NeedsFH | core.NeedsSession
