@@ -69,14 +69,14 @@ func TestSequenceFieldsAreReadFromTheCompoundHead(t *testing.T) {
 	}
 
 	if s.Session != id || s.SeqID != 0xfffffffe || s.Slot != 5 || s.HighestSlot != 9 ||
-		!s.CacheThis {
+		!s.CacheThis || s.Ops != 2 {
 		t.Errorf("sequence fields %+v", s)
 	}
 
 	rec = seqCall("", 2, 1, seqOp(id, 1, 0, 0, false))
 
 	c, _ = wire.ParseCall(rec)
-	if s, ok = c.Sequence(); !ok || s.CacheThis || s.SeqID != 1 || s.Slot != 0 {
+	if s, ok = c.Sequence(); !ok || s.CacheThis || s.SeqID != 1 || s.Slot != 0 || s.Ops != 1 {
 		t.Errorf("a minor version 2 call with cachethis false reads %+v, %v", s, ok)
 	}
 }

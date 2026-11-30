@@ -54,6 +54,7 @@ func FuzzRecord(f *testing.F) {
 	}
 	f.Add(overTheCapCall())
 	f.Add(framed(seqCall("", 1, 1, seqOp([16]byte{1}, 1, 0, 0, true))))
+	f.Add(framed(seqCall("", 1, 9, seqOp([16]byte{1}, 1, 0, 0, true))))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		n, _, err := wire.Fragment(b)
 		if err != nil {
@@ -73,10 +74,17 @@ func FuzzRecord(f *testing.F) {
 		// SEQUENCE fields are read only from a COMPOUND past minor version 0 whose
 		// arguments hold them: the tag length, the minor, the count, the code
 		// and 32 bytes.
-		if _, ok := c.Sequence(); ok {
+		if seq, ok := c.Sequence(); ok {
 			if m, _ := c.MinorVersion(); m == 0 || len(c.Args()) < 48 {
 				t.Fatalf("sequence fields read from minor %d, %d bytes of arguments",
 					m, len(c.Args()))
+			}
+			// The count is the word past the tag and the minor version: a call
+			// that reads SEQUENCE carries at least that one operation.
+			at := 4 + roundTo4(len(c.Tag())) + 4
+			if seq.Ops == 0 || seq.Ops != binary.BigEndian.Uint32(c.Args()[at:]) {
+				t.Fatalf("a read SEQUENCE carries an operation count of %d, the call's is %d",
+					seq.Ops, binary.BigEndian.Uint32(c.Args()[at:]))
 			}
 		}
 		r := wire.AppendAccepted(nil, c.XID(), wire.AcceptProgUnavail)
