@@ -109,6 +109,19 @@ func TestFaultsWrapsEveryMethodAsWritten(t *testing.T) {
 				params = append(params, n.Name)
 			}
 		}
+		// Renew takes its own fault instead of consulting at, because a
+		// scripted answer hands the call a status in inner's place, and at
+		// answers errors only. Its body is one statement longer for the same
+		// reason (assignment, switch, return); every other method keeps the
+		// two-statement wrap.
+		want := "f.at(ctx, vfs.Op" + name + ")"
+		size := 2
+
+		if name == "Renew" {
+			want = "f.take(vfs.OpRenew)"
+			size = 3
+		}
+
 		body := fn.Body.List
 		var consult, pass string
 		if s, ok := body[0].(*ast.IfStmt); ok && s.Init != nil {
@@ -116,11 +129,20 @@ func TestFaultsWrapsEveryMethodAsWritten(t *testing.T) {
 				consult = types.ExprString(a.Rhs[0])
 			}
 		}
+
+		if a, ok := body[0].(*ast.AssignStmt); ok && len(a.Rhs) == 1 {
+			consult = types.ExprString(a.Rhs[0])
+		}
+
 		if r, ok := body[len(body)-1].(*ast.ReturnStmt); ok && len(r.Results) == 1 {
 			pass = types.ExprString(r.Results[0])
 		}
-		if want := "f.at(ctx, vfs.Op" + name + ")"; len(body) != 2 || consult != want {
-			t.Errorf("%s first consults %q, want %q, then returns", name, consult, want)
+
+		if len(body) != size || consult != want {
+			t.Errorf(
+				"%s first consults %q, want %q, over a body of %d statements, want %d",
+				name, consult, want, len(body), size,
+			)
 		}
 		if want := "f.inner." + name + "(" + strings.Join(params, ", ") + ")"; pass != want {
 			t.Errorf("%s returns %q, want %q", name, pass, want)

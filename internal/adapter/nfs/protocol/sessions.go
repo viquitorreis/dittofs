@@ -65,6 +65,7 @@ type Sessions struct {
 
 	sessions map[SessionID]*Session
 	byClient map[vfs.ClientID][]*Session
+	limits   map[vfs.ClientID]*limiter
 	refs     atomic.Uint64
 }
 
@@ -79,6 +80,7 @@ func NewSessions(b *resources.Budgets, clk Clock, rnd io.Reader) *Sessions {
 		rnd:      rnd,
 		sessions: make(map[SessionID]*Session),
 		byClient: make(map[vfs.ClientID][]*Session),
+		limits:   make(map[vfs.ClientID]*limiter),
 	}
 }
 
@@ -392,7 +394,19 @@ type Session struct {
 	MustEnforce []uint32
 	MustAllow   []uint32
 
+	// lim is the client's lease limiter, whose reading and kept status the
+	// session's SEQUENCEs serve.
+	lim *limiter
+
 	tab slots // the fore channel's slots, under their own mutex
+
+	// grace is the grace instances this session's own replies showed, which
+	// its client's RECLAIM_COMPLETE names, with merged the kept status they
+	// were last shown from. Guarded by graceMu, taken only while the kept
+	// status asks for a reclaim.
+	grace   []vfs.GraceRef
+	merged  *vfs.ClientStatus
+	graceMu sync.Mutex
 
 	// Guarded by Sessions.mu.
 	ended  bool
@@ -503,6 +517,15 @@ func (s *Sessions) Create(cl vfs.ClientID, sp Spec) (*Session, error) {
 
 	s.sessions[sess.ID] = sess
 	s.byClient[cl] = append(s.byClient[cl], sess)
+
+	lim := s.limits[cl]
+	if lim == nil {
+		lim = &limiter{}
+		lim.last.Store(-1)
+		s.limits[cl] = lim
+	}
+
+	sess.lim = lim
 
 	return sess, nil
 }
@@ -683,6 +706,11 @@ func (s *Sessions) endLocked(sess *Session) {
 	left := slices.DeleteFunc(s.byClient[sess.Client], isSession(sess))
 	if len(left) == 0 {
 		delete(s.byClient, sess.Client)
+
+		// The client's limiter goes with its last session, its accepted mark
+		// with it: a session made anew renews at its first SEQUENCE, like a
+		// node restarted.
+		delete(s.limits, sess.Client)
 
 		return
 	}

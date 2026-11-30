@@ -2,6 +2,7 @@ package v4
 
 import (
 	"context"
+	"errors"
 
 	"github.com/cubbit/dittofs/internal/adapter/core"
 	"github.com/cubbit/dittofs/internal/adapter/nfs/protocol"
@@ -32,15 +33,28 @@ type sequenceResOk struct {
 	StatusFlags   uint32
 }
 
+// The SEQ4_STATUS bits of the reply's status flags (RFC 8881 section 18.46.3):
+// the three this node reports, read from the status its client's last lease
+// renewal answered. The callback channel's faults, whose bits they neighbour
+// in the table, are not reported by this node yet.
+const (
+	seqStatusAdminRevoked      uint32 = 0x20
+	seqStatusRecallableRevoked uint32 = 0x40
+	seqStatusReclaimNeeded     uint32 = 0x100
+)
+
 // Sequence answers SEQUENCE (RFC 8881 section 18.46; RFC 21 section 3.1): it
 // judges the slot the call named, which the connection's flow already marked in
 // flight for this request, and raises the request to the session level. A
 // refusal is its status alone and leaves the slot as it was: the refusals that
 // come before the slot's verdict hold no mark, and the one after the mark was
 // taken, a connection not bound to the session, frees it, so the cache stores
-// nothing in the slot (RFC 8881 section 2.10.6.1.2). The reply of a request that
-// ran is stored, with the slot's sequence ID, by the cache once the whole reply
-// is encoded. The retry of a request whose reply was not kept is the one
+// nothing in the slot (RFC 8881 section 2.10.6.1.2). An admitted SEQUENCE also
+// renews the client's lease, claiming a renewal at most once per renewal
+// interval first, serves the status the claim kept as its reply's flags, and
+// shows the status's grace instances to the session. The reply of a request
+// that ran is stored, with the slot's sequence ID, by the cache once the whole
+// reply is encoded. The retry of a request whose reply was not kept is the one
 // exception: SEQUENCE is answered as it was and the members after it refuse.
 //
 // ponytail: both highest slot IDs the reply carries are the highest slot the
@@ -49,11 +63,15 @@ type sequenceResOk struct {
 // slot only after the server lowers sr_target_highest_slotid, which it never
 // does. Revisit when slots shrink.
 //
-// ponytail: the reply's status flags are zero: no back channel fault, revoked
-// state or lease signal is reported yet. Set them where the lease and the
-// callbacks raise one.
+// decision: a renewal that answers the client stale ends its sessions and
+// the renewing SEQUENCE is answered BADSESSION, not STALE_CLIENTID: the
+// renewal told the registry the client is gone, its sessions are ended, so
+// none holds the session the member names, which is what BADSESSION answers
+// (RFC 8881 section 18.46.3). No courtesy window, the expired client is
+// served none (RFC 21 section 3.1). Overturned if a client is seen to
+// depend on an expired session being told so.
 func (h *Handlers) Sequence(
-	_ context.Context,
+	ctx context.Context,
 	r *core.Request,
 	a sequenceArgs,
 ) (sequenceRes, error) {
@@ -117,6 +135,48 @@ func (h *Handlers) Sequence(
 
 	r.Level = r.Level&core.NeedsFH | core.NeedsSession
 
+	// The lease: the limiter claims the renewal at most once per interval,
+	// and the reply's flags read the status the claim kept, which may trail a
+	// revoke by as much as that interval (RFC 14 section 4.1).
+	//
+	// decision: a revoke or a loss reaches the flags at most one renewal
+	// interval late, because only a claim past the interval reads a fresh
+	// status; a client is served the flags the last claim kept meanwhile.
+	// Overturned by a client shown to break state its lease's owner revoked
+	// within the interval.
+	var flags uint32
+
+	if owed, kept := h.Sessions.Claim(sess); owed {
+		status, err := h.VFS.Renew(ctx, r.Call, sess.Client)
+		if err != nil {
+			h.Sessions.Unclaim(sess)
+
+			var gone *vfs.StateError
+			if errors.As(err, &gone) && gone.Kind == vfs.StateStaleClient {
+				h.Sessions.EndClient(sess.Client)
+
+				return sequenceRes{}, errBadSession
+			}
+
+			// The flow marked the slot busy for this request when it was the
+			// slot's next: free it, so the reply cache stores nothing for the
+			// error, which would otherwise answer the client's retry with the
+			// delay that failed instead of running it afresh (RFC 8881 section
+			// 2.10.6.1.2).
+			sess.Release(a.SlotID, st.SeqOwner)
+
+			return sequenceRes{}, err
+		}
+
+		h.Sessions.Settled(sess, &status)
+
+		flags = statusFlags(&status)
+		sess.Shown(&status)
+	} else if kept != nil {
+		flags = statusFlags(kept)
+		sess.Shown(kept)
+	}
+
 	highest := sess.Fore.Slots - 1
 
 	return sequenceRes{Ok: &sequenceResOk{
@@ -125,5 +185,26 @@ func (h *Handlers) Sequence(
 		SlotID:        a.SlotID,
 		HighestSlot:   highest,
 		TargetHighest: highest,
+		StatusFlags:   flags,
 	}}, nil
+}
+
+// statusFlags is the reply's SEQ4_STATUS word of the status the client's last
+// renewal answered (RFC 8881 section 18.46.3).
+func statusFlags(st *vfs.ClientStatus) uint32 {
+	var f uint32
+
+	if st.AdminRevoked {
+		f |= seqStatusAdminRevoked
+	}
+
+	if st.RecallableRevoked {
+		f |= seqStatusRecallableRevoked
+	}
+
+	if st.ReclaimNeeded {
+		f |= seqStatusReclaimNeeded
+	}
+
+	return f
 }

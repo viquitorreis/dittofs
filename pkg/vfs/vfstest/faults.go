@@ -16,11 +16,13 @@ type FaultService struct {
 	armed []*fault // in the order armed
 }
 
-// fault is one armed fault: an error to answer or a hold to wait on.
+// fault is one armed fault: an error to answer, a status Renew is answered
+// with in inner's place, or a hold to wait on.
 type fault struct {
-	op   vfs.Op
-	err  error
-	hold *Hold
+	op     vfs.Op
+	err    error
+	answer *vfs.ClientStatus
+	hold   *Hold
 }
 
 var _ vfs.Service = (*FaultService)(nil)
@@ -44,6 +46,14 @@ func Faults(inner vfs.Service) *FaultService {
 // reaching inner. A TestState it fires on answers err for every reference.
 func (f *FaultService) Fail(op vfs.Op, err error) {
 	f.arm(&fault{op: op, err: err})
+}
+
+// AnswerRenew makes the next call of Renew answer st, the status the lease's
+// renewal would have, without reaching inner. It is a scripted answer in the
+// call's place, the same fault as Fail with a value instead of an error, and
+// it fires once as Fail does.
+func (f *FaultService) AnswerRenew(st vfs.ClientStatus) {
+	f.arm(&fault{op: vfs.OpRenew, answer: &st})
 }
 
 // Hold makes the next call of op wait until Release, or until its context
@@ -166,9 +176,25 @@ func (f *FaultService) ClientByName(ctx context.Context, c vfs.Call, p vfs.Proto
 	return f.inner.ClientByName(ctx, c, p, name)
 }
 
+// Renew takes its own fault rather than consult at, because an armed answer
+// hands the call a status in inner's place and at answers errors only.
 func (f *FaultService) Renew(ctx context.Context, c vfs.Call, cl vfs.ClientID) (vfs.ClientStatus, error) {
-	if err := f.at(ctx, vfs.OpRenew); err != nil {
-		return vfs.ClientStatus{}, err
+	a := f.take(vfs.OpRenew)
+	switch {
+	case a == nil:
+	case a.answer != nil:
+		return *a.answer, nil
+	case a.err != nil:
+		return vfs.ClientStatus{}, a.err
+	default:
+		// a hold: wait it out as at does, then serve the call as inner
+		// answers it.
+		close(a.hold.reached)
+
+		select {
+		case <-a.hold.release:
+		case <-ctx.Done():
+		}
 	}
 	return f.inner.Renew(ctx, c, cl)
 }

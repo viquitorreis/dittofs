@@ -130,6 +130,16 @@ func (n *node) withPool(ceiling int64) *resources.Budget {
 	return b
 }
 
+// withClock is withPool over the clock the test drives, so the renewals the
+// registry counts move only when the test advances it.
+func (n *node) withClock(clk protocol.Clock) *resources.Budget {
+	b := resources.NewBudget("sessions", 1<<30)
+	n.sessions = protocol.NewSessions(&resources.Budgets{Connection: b}, clk, &counter{})
+	n.h.Sessions = n.sessions
+
+	return b
+}
+
 // request is a COMPOUND's request on a connection, with the connection's
 // session list.
 func request(call vfs.Call, bound *protocol.Bound) *core.Request {
@@ -157,6 +167,9 @@ func (n *node) createOn(t *testing.T, r *core.Request, a ask, x adaptertest.Expe
 var (
 	builds = adaptertest.Expect{Completes: true}
 	refuse = adaptertest.Expect{}
+	// renews names a SEQUENCE the client's first past its renewal interval,
+	// whose claim calls the service's Renew once.
+	renews = adaptertest.Expect{Call: vfs.OpRenew}
 )
 
 // propose runs EXCHANGE_ID as call and answers the client and the sequence

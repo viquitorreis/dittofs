@@ -3,7 +3,9 @@ package v4
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/cubbit/dittofs/internal/adapter/adaptertest"
 	"github.com/cubbit/dittofs/internal/adapter/adaptertest/nfsharness"
@@ -39,11 +41,17 @@ type seqNode struct {
 // newSeqNode confirms a client and makes its session of slots fore slots: under
 // SP4_MACH_CRED when protect is set.
 func newSeqNode(t *testing.T, slots uint32, protect bool) *seqNode {
+	return newSeqNodeClock(t, slots, protect, &clock{})
+}
+
+// newSeqNodeClock is newSeqNode whose registry reads clk, the clock its lease
+// renewals count and only a test moves.
+func newSeqNodeClock(t *testing.T, slots uint32, protect bool, clk protocol.Clock) *seqNode {
 	t.Helper()
 
 	rn := adaptertest.NewRunner(t)
 	n := newNode(t, rn, 7)
-	s := &seqNode{node: n, pool: n.withPool(1 << 24), foreign: new(resources.Buf)}
+	s := &seqNode{node: n, pool: n.withClock(clk), foreign: new(resources.Buf)}
 
 	var cl vfs.ClientID
 
@@ -99,11 +107,12 @@ func (s *seqNode) seqRequest(b *protocol.Bound, key uint64, owner *resources.Buf
 	return r
 }
 
-// run runs SEQUENCE with a over r.
-func (s *seqNode) run(t *testing.T, r *core.Request, a []byte) []byte {
+// run runs SEQUENCE with a over r, e naming the mutating call the request
+// is due.
+func (s *seqNode) run(t *testing.T, r *core.Request, a []byte, e adaptertest.Expect) []byte {
 	t.Helper()
 
-	return nfsharness.Member(t, s.rn, s.members, opSequence, r, a, refuse)
+	return nfsharness.Member(t, s.rn, s.members, opSequence, r, a, e)
 }
 
 // head is SEQUENCE's result head, its code and the status.
@@ -193,7 +202,7 @@ func TestSequenceAnswersItsRefusalsAsItsResult(t *testing.T) {
 			r := s.seqRequest(b, key, owner)
 			r.State.(*protocol.State).SeqFirst = c.first
 
-			if got := s.run(t, r, c.args(s)); !bytes.Equal(got, head(c.status)) {
+			if got := s.run(t, r, c.args(s), refuse); !bytes.Equal(got, head(c.status)) {
 				t.Errorf("SEQUENCE answered %x, want %x", got, head(c.status))
 			}
 
@@ -241,7 +250,7 @@ func TestSequenceAnswersTheGrantAsItsHighestSlot(t *testing.T) {
 			}
 
 			r := s.seqRequest(new(protocol.Bound), key, owner)
-			got := s.run(t, r, sequence(s.sess.ID, 1, slot, c.highest, false))
+			got := s.run(t, r, sequence(s.sess.ID, 1, slot, c.highest, false), renews)
 
 			want := append(head(statusOK), s.sess.ID[:]...)
 			want = append(want, words(1, slot, manySlots-1, manySlots-1, 0)...)
@@ -277,7 +286,7 @@ func TestSequenceAnswersTheRetryOfAnUncachedRequestOK(t *testing.T) {
 	owner := new(resources.Buf)
 	r := s.seqRequest(new(protocol.Bound), key, owner)
 
-	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false))
+	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false), renews)
 
 	want := append(head(statusOK), s.sess.ID[:]...)
 	want = append(want, words(1, 0, 0, 0, 0)...)
@@ -317,7 +326,14 @@ func TestSequenceBindsAnUnboundConnection(t *testing.T) {
 		owner := new(resources.Buf)
 		s.sess.Begin(0, seq, key, owner)
 
-		got := s.run(t, s.seqRequest(b, key, owner), sequence(s.sess.ID, seq, 0, 0, false))
+		// the client's first SEQUENCE claims its lease's renewal; the next
+		// one, within the interval, is due no call.
+		e := refuse
+		if seq == 1 {
+			e = renews
+		}
+
+		got := s.run(t, s.seqRequest(b, key, owner), sequence(s.sess.ID, seq, 0, 0, false), e)
 		if len(got) != sequenceOKLen {
 			t.Fatalf("SEQUENCE %d answered %x, want %d bytes", seq, got, sequenceOKLen)
 		}
@@ -345,7 +361,7 @@ func TestSequenceRefusesAnUnboundConnectionUnderMachCred(t *testing.T) {
 	owner := new(resources.Buf)
 	s.sess.Begin(0, 1, key, owner)
 
-	got := s.run(t, s.seqRequest(b, key, owner), sequence(s.sess.ID, 1, 0, 0, false))
+	got := s.run(t, s.seqRequest(b, key, owner), sequence(s.sess.ID, 1, 0, 0, false), refuse)
 	if !bytes.Equal(got, head(statusConnNotBound)) {
 		t.Errorf("SEQUENCE answered %x, want %x", got, head(statusConnNotBound))
 	}
@@ -370,7 +386,7 @@ func TestSequenceRefusesAnUnboundConnectionUnderMachCred(t *testing.T) {
 	owner = new(resources.Buf)
 	s.sess.Begin(0, 1, key, owner)
 
-	got = s.run(t, s.seqRequest(bound, key, owner), sequence(s.sess.ID, 1, 0, 0, false))
+	got = s.run(t, s.seqRequest(bound, key, owner), sequence(s.sess.ID, 1, 0, 0, false), renews)
 	if len(got) != sequenceOKLen {
 		t.Errorf("SEQUENCE 1 on the bound connection answered %x, want %d bytes",
 			got, sequenceOKLen)
@@ -392,6 +408,7 @@ func TestSequenceNeedsItsMark(t *testing.T) {
 		t,
 		s.seqRequest(new(protocol.Bound), key, owner),
 		sequence(s.sess.ID, 1, 0, 0, false),
+		refuse,
 	)
 	if !bytes.Equal(got, head(statusDelay)) {
 		t.Errorf("SEQUENCE answered %x, want %x", got, head(statusDelay))
@@ -421,7 +438,7 @@ func TestSequenceRefusesASlotFreedAfterItWasBusy(t *testing.T) {
 
 	r := s.seqRequest(new(protocol.Bound), key, owner)
 
-	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false))
+	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false), refuse)
 	if !bytes.Equal(got, head(statusDelay)) {
 		t.Errorf("SEQUENCE answered %x, want %x", got, head(statusDelay))
 	}
@@ -490,5 +507,322 @@ func TestTheSequenceMemberAllocatesOnlyItsResult(t *testing.T) {
 		}
 	}); n > 1 {
 		t.Errorf("the SEQUENCE member allocates %v per call, want its result alone", n)
+	}
+}
+
+// renewals counts the lease renewals the service's record holds.
+func renewals(rn *adaptertest.Runner) int {
+	n := 0
+
+	for _, op := range rn.Rec.Ops() {
+		if op == vfs.OpRenew {
+			n++
+		}
+	}
+
+	return n
+}
+
+// A client's SEQUENCE renews its lease at most once per renewal interval: the
+// member claims the renewal when the client has none kept yet or the interval
+// passed, and every other SEQUENCE of the interval reads the status the claim
+// kept. The start state is the limiter's own, not a clock reading, so the
+// first SEQUENCE renews over a clock that has yet to move, and the claim at
+// 10 s is at the boundary: 9.999 s in nothing is due (RFC 21 section 3.1; RFC
+// 14 section 4.1). The renewal writes nothing, so no call but the renewals
+// reaches the service.
+func TestSequenceRenewsOncePerRenewalInterval(t *testing.T) {
+	const key = 1
+
+	clk := &clock{}
+	s := newSeqNodeClock(t, 1, false, clk)
+	s.rn.Rec.Reset() // the window holds the SEQUENCEs' calls alone, not the setup's
+
+	owner := new(resources.Buf)
+	s.sess.Begin(0, 1, key, owner)
+
+	r := s.seqRequest(new(protocol.Bound), key, owner)
+	a := sequenceArgs{SessionID: s.sess.ID, SequenceID: 1}
+
+	again := func() {
+		t.Helper()
+
+		r.Level = core.NeedsNegotiated
+
+		if _, err := s.h.Sequence(context.Background(), r, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for range 10_000 {
+		again()
+	}
+
+	if got := renewals(s.rn); got != 1 {
+		t.Fatalf("the lease was renewed %d times over the interval, want 1", got)
+	}
+
+	for _, op := range s.rn.Rec.Ops() {
+		if op != vfs.OpRenew {
+			t.Errorf("a SEQUENCE reached the service as %s, want the renewal alone", op)
+		}
+	}
+
+	clk.advance(9999 * time.Millisecond)
+	again()
+
+	if got := renewals(s.rn); got != 1 {
+		t.Fatalf("the lease was renewed %d times 9.999 s into the interval, want still 1", got)
+	}
+
+	clk.advance(time.Millisecond)
+	again()
+
+	if got := renewals(s.rn); got != 2 {
+		t.Fatalf("past the renewal interval the lease was renewed %d times, want 2", got)
+	}
+}
+
+// The reply's status flags are the three the last renewal's status kept, each
+// carried alone, and a SEQUENCE within the interval serves the same bits with
+// no second renewal (RFC 8881 section 18.46.3; RFC 21 section 3.1).
+func TestSequenceAnswersTheStatusItKept(t *testing.T) {
+	const key = 1
+
+	cases := []struct {
+		name string
+		held vfs.ClientStatus
+		want uint32
+	}{
+		{"an administrator's revocation", vfs.ClientStatus{AdminRevoked: true}, 0x20},
+		{"a recallable revocation", vfs.ClientStatus{RecallableRevoked: true}, 0x40},
+		{
+			"a grace instance to reclaim",
+			vfs.ClientStatus{ReclaimNeeded: true, Reclaim: []vfs.GraceRef{{Instance: 1}}},
+			0x100,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			clk := &clock{}
+			s := newSeqNodeClock(t, 1, false, clk)
+			s.rn.Faults.AnswerRenew(c.held)
+
+			owner := new(resources.Buf)
+			s.sess.Begin(0, 1, key, owner)
+			r := s.seqRequest(new(protocol.Bound), key, owner)
+			a := sequenceArgs{SessionID: s.sess.ID, SequenceID: 1}
+
+			first, err := s.h.Sequence(context.Background(), r, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if first.Ok == nil {
+				t.Fatalf("the renewing SEQUENCE answered %+v, want a result", first)
+			}
+
+			if first.Ok.StatusFlags != c.want {
+				t.Fatalf("the renewing SEQUENCE carried flags %#x, want %#x",
+					first.Ok.StatusFlags, c.want)
+			}
+
+			r.Level = core.NeedsNegotiated
+
+			second, err := s.h.Sequence(context.Background(), r, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if second.Ok == nil {
+				t.Fatalf("the SEQUENCE within the interval answered %+v, want a result", second)
+			}
+
+			if second.Ok.StatusFlags != c.want {
+				t.Fatalf("the SEQUENCE within the interval carried flags %#x, want %#x",
+					second.Ok.StatusFlags, c.want)
+			}
+
+			if got := renewals(s.rn); got != 1 {
+				t.Errorf("a SEQUENCE within the interval renewed the lease %d times, want 1",
+					got)
+			}
+		})
+	}
+}
+
+// A renewal that answers the client stale ends its sessions; the SEQUENCE is
+// answered BADSESSION, no courtesy window, and the registry holds none of the
+// client afterwards (RFC 21 section 3.1).
+func TestSequenceEndsTheClientWhenRenewAnswersStaleClient(t *testing.T) {
+	const key = 1
+
+	clk := &clock{}
+	s := newSeqNodeClock(t, 1, false, clk)
+	s.rn.Faults.Fail(vfs.OpRenew, &vfs.StateError{Kind: vfs.StateStaleClient})
+
+	owner := new(resources.Buf)
+	s.sess.Begin(0, 1, key, owner)
+	r := s.seqRequest(new(protocol.Bound), key, owner)
+
+	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false), renews)
+	if !bytes.Equal(got, head(statusBadSession)) {
+		t.Fatalf("the renewing SEQUENCE answered %x, want %x", got, head(statusBadSession))
+	}
+
+	if sess, ok := s.sessions.Get(s.sess.ID); ok {
+		t.Errorf("the registry still holds the stale client's session %x", sess.ID)
+	}
+
+	again := s.seqRequest(new(protocol.Bound), key, new(resources.Buf))
+
+	got = s.run(t, again, sequence(s.sess.ID, 1, 0, 0, false), refuse)
+	if !bytes.Equal(got, head(statusBadSession)) {
+		t.Fatalf("the next SEQUENCE answered %x, want %x again", got, head(statusBadSession))
+	}
+}
+
+// A renewal that fails after the slot's verdict frees the slot and hands the
+// claim back: a SEQUENCE error is never stored in the reply cache, so the
+// client's retry of the same slot and sequence ID runs afresh, another
+// renewal among it, not the delay from the slot (RFC 8881 sections 2.10.6.1.2
+// and 2.10.6.1.3).
+func TestAFailedRenewAfterTheVerdictFreesTheSlot(t *testing.T) {
+	const key = 1
+
+	clk := &clock{}
+	s := newSeqNodeClock(t, 1, false, clk)
+	s.rn.Faults.Fail(vfs.OpRenew, &vfs.Delay{Cause: vfs.DelayResources})
+
+	owner := new(resources.Buf)
+	s.sess.Begin(0, 1, key, owner)
+	r := s.seqRequest(new(protocol.Bound), key, owner)
+
+	got := s.run(t, r, sequence(s.sess.ID, 1, 0, 0, false), renews)
+	if !bytes.Equal(got, head(statusDelay)) {
+		t.Fatalf("the SEQUENCE whose renewal failed answered %x, want %x",
+			got, head(statusDelay))
+	}
+
+	// A retry reaches the slot as a new request, whose record buffer is a
+	// mark owner of its own: a slot left marked holds its first request's
+	// owner for ever and answers the retry busy. The owner of the first
+	// request would be admitted even through that mark.
+	owner2 := new(resources.Buf)
+	if got := s.sess.Begin(0, 1, key, owner2); got != protocol.SlotNew {
+		t.Fatalf("the retry's Begin says %v, want the slot free", got)
+	}
+
+	retry := s.seqRequest(new(protocol.Bound), key, owner2)
+
+	got = s.run(t, retry, sequence(s.sess.ID, 1, 0, 0, false), renews)
+	if len(got) != sequenceOKLen {
+		t.Fatalf("the retry answered %x, want a run answer of %d bytes", got, sequenceOKLen)
+	}
+
+	if got := renewals(s.rn); got != 1 {
+		t.Errorf("the retry renewed the lease %d times, want a fresh claim's 1", got)
+	}
+}
+
+// A renewal that fails hands its claim back: the next SEQUENCE, with no whole
+// interval passing, renews again rather than wait the interval out past the
+// failure (RFC 21 section 3.1).
+func TestAFailedRenewGivesTheClaimBack(t *testing.T) {
+	const key = 1
+
+	clk := &clock{}
+	s := newSeqNodeClock(t, 1, false, clk)
+	s.rn.Faults.Fail(vfs.OpRenew, &vfs.Delay{Cause: vfs.DelayConflict})
+
+	owner := new(resources.Buf)
+	s.sess.Begin(0, 1, key, owner)
+	r := s.seqRequest(new(protocol.Bound), key, owner)
+	a := sequenceArgs{SessionID: s.sess.ID, SequenceID: 1}
+
+	r.Level = core.NeedsNegotiated
+
+	_, err := s.h.Sequence(context.Background(), r, a)
+
+	var held *vfs.Delay
+	if !errors.As(err, &held) {
+		t.Fatalf("the renewal's failure answered %v, want a delay", err)
+	}
+
+	if got := s.sess.Begin(0, 1, key, owner); got != protocol.SlotNew {
+		t.Fatalf("the retry's Begin says %v, want the slot freed", got)
+	}
+
+	r.Level = core.NeedsNegotiated
+
+	if _, err := s.h.Sequence(context.Background(), r, a); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := renewals(s.rn); got != 2 {
+		t.Fatalf("the lease was renewed %d times, want the failed claim and a second", got)
+	}
+}
+
+// The claim past the interval is one across the whole slot table: 64 SEQUENCEs
+// of one client crossing the interval together make a single Renew, the claim
+// taken under the registry's lock before the call it claims for, so slots
+// crossing beside a renewal in flight are served by it (RFC 21 section 3.1).
+func TestSequenceRenewsOncePastTheIntervalFromEverySlot(t *testing.T) {
+	const key = 1
+
+	clk := &clock{}
+	s := newSeqNodeClock(t, 64, false, clk)
+
+	hold := s.rn.Faults.Hold(vfs.OpRenew)
+
+	done := make(chan struct{}, 64)
+
+	for slot := uint32(0); slot < 64; slot++ {
+		go func(slot uint32) {
+			owner := new(resources.Buf)
+			s.sess.Begin(slot, 1, key, owner)
+			r := s.seqRequest(new(protocol.Bound), key, owner)
+			r.Level = core.NeedsNegotiated
+
+			_, err := s.h.Sequence(context.Background(), r, sequenceArgs{
+				SessionID:  s.sess.ID,
+				SequenceID: 1,
+				SlotID:     slot,
+			})
+			if err != nil {
+				t.Error(err)
+			}
+
+			done <- struct{}{}
+		}(slot)
+	}
+
+	// bounded waits, each ending the test rather than hanging it: a claim
+	// that never charges leaves the Renew the hold waits for away, and a
+	// registry lock held across it leaves the slots behind.
+	waitReached(t, hold)
+
+	for range 63 {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			hold.Release()
+
+			t.Fatal("a SEQUENCE crossing beside the held renewal never answered")
+		}
+	}
+
+	hold.Release()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the SEQUENCE whose renewal was held never answered")
+	}
+
+	if got := renewals(s.rn); got != 1 {
+		t.Fatalf("the crossing renewed the lease %d times, want the one claim", got)
 	}
 }
