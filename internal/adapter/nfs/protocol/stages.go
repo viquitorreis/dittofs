@@ -290,6 +290,7 @@ func (s *stage) sequence(r *core.Request, st *State, hd header) {
 	}
 
 	st.SeqFirst, st.SeqKey, st.SeqOwner = true, callerKey(hd), hd.rec
+	st.SeqOps, st.ReplyHead = seq.Ops, wire.AcceptedLen+wire.StatusLen(hd.call())
 
 	if s.sessions == nil {
 		return

@@ -21,8 +21,23 @@ import (
 // profile, which would put the session here.
 type State struct {
 	Cur, Saved Current // the current filehandle and stateid, and SAVEFH's copy
-	MaxReply   int     // the session's ca_maxresponsesize, set by SEQUENCE; 0: no SEQUENCE ran
-	MaxCached  int     // its ca_maxresponsesize_cached where sa_cachethis is set; 0: not cached
+	MaxReply   int     // the budget left after SEQUENCE, debited by each member; counts only while Budgeted, where 0 is a real budget
+	MaxCached  int     // the same of ca_maxresponsesize_cached, where Cached is set
+
+	// Budgeted is set by SEQUENCE once it has set MaxReply, so a budget of
+	// exactly 0, which the floor grant leaves, is told from no SEQUENCE ran.
+	// Cached is sa_cachethis: MaxCached is then a budget too. A row that clamps
+	// its own reply clears Budgeted once its hook has run, so no later member is
+	// refused for the bytes it left (RFC 20 section 4.3).
+	Budgeted, Cached bool
+
+	// SeqOps is the compound's operation count and ReplyHead the bytes its reply
+	// carries before the first result, the accepted header and the compound's
+	// status head, which SEQUENCE reads from Route's call. The accepted header is
+	// the AUTH_NONE verifier's 24 bytes: a GSS verifier makes it longer and the
+	// reply head is then underestimated.
+	SeqOps    uint32
+	ReplyHead int
 
 	// Bound is the connection's list of bound sessions, shared by every
 	// COMPOUND on it; nil where the state was built without a connection.
