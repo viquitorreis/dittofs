@@ -264,7 +264,8 @@ so that subtasks and tests can cite them.
   request (RFC 8881 §2.10.6.1), and a `CB_SEQUENCE` error leaves the client's slot unchanged
   (§2.10.6.1.2), so:
   - a slot's sequence ID advances only on a `CB_SEQUENCE` result of `NFS4_OK`, or on
-    `NFS4ERR_RETRY_UNCACHED_REP` to a resent call, which proves the client ran it;
+    `NFS4ERR_RETRY_UNCACHED_REP` for the operation after the `CB_SEQUENCE` of a resent call, which
+    proves the client ran it (RFC 8881 §2.10.6.1.3 puts that status there for `CB_SEQUENCE` too);
   - `NFS4ERR_BADSLOT` and `NFS4ERR_SEQ_MISORDERED` say the client's view of the slot differs from
     ours, and a resend at that ID would fail the same way, so they retire the slot for the back
     channel's life and fail that callback; a back channel whose slots are all retired is silent
@@ -612,7 +613,8 @@ internal/adapter/adaptertest/nfsclient/
   call). D3's rules, each at the bytes the scripted client reads: a call whose reply is lost, the
   connection closed, a new one bound: the same call is resent first with the same sequence ID, the
   client answers it, and the next recall on that slot carries the next ID and succeeds (catches a
-  different call sent on a reused ID, answered `NFS4ERR_RETRY_UNCACHED_REP`, or a slot freed at
+  different call sent on a reused ID, answered `NFS4ERR_RETRY_UNCACHED_REP` on the operation after the `CB_SEQUENCE`, or a slot
+  freed at
   the close); the resend carrying an XID the new connection's allocator issued, with a second call
   sent there meanwhile and each answer freeing its own slot (catches a carried XID matching another
   call's reply); one call answered `NFS4ERR_SEQ_MISORDERED`, then the next call going on the other
