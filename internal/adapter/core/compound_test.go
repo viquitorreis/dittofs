@@ -655,7 +655,8 @@ func TestAMemberCallTheCloseEndsIsNoError(t *testing.T) {
 // under a success is malformed (RFC 20 §4.3).
 func TestANoReplyMemberLeavesTheCompoundUnanswered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newServed(t, 1<<20, adapter.Deps{})
+		o := &orderedReplay{}
+		s := ordered(t, o)
 		hold := s.faults.Hold(vfs.OpCreate)
 		s.compound(1, testproto.Msg{Op: testproto.OpPutFH, Handle: s.root}, testproto.Msg{Op: testproto.OpCreate, Name: "a"}, testproto.Msg{Op: testproto.OpCreate, Name: "b"}, echo)
 		<-hold.Reached()
@@ -663,6 +664,12 @@ func TestANoReplyMemberLeavesTheCompoundUnanswered(t *testing.T) {
 		hold.Release()
 		if !s.sentNothing() || s.creates() != 1 {
 			t.Errorf("a compound whose second Create meets a NoReply row was answered, or made %d files; want nothing sent and the first file made", s.creates())
+		}
+
+		if n := o.stored.Load(); n != 0 {
+			t.Errorf(
+				"%d replies stored for a live compound a NoReply member left unanswered, "+
+					"want none: the connection is not closed", n)
 		}
 	})
 }

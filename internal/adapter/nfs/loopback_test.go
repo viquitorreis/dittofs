@@ -62,7 +62,7 @@ func mutating(t *testing.T, versions settings.VersionRange) (*memory.Service, ne
 	t.Helper()
 	d := leakChecked(t)
 	mem := d.VFS.(*memory.Service)
-	ts := tables(d)
+	ts := tables(handlers(d))
 	nfs3 := mutatingRow(mem)
 	nfs3.Versions = core.Range{First: 3, Last: 3} // NFSv3's request carries version 3
 	v3 := core.NewOpTable(ts.V3.Errors, false, nfs3)
@@ -84,7 +84,7 @@ func mutating(t *testing.T, versions settings.VersionRange) (*memory.Service, ne
 			"mount",
 			"nlm",
 			"nsm",
-		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets),
+		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets, nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -463,7 +463,7 @@ const (
 func TestEachNewRowAnswersThroughTheServer(t *testing.T) {
 	d := leakChecked(t)
 	mem := d.VFS.(*memory.Service)
-	ts := tables(d)
+	ts := tables(handlers(d))
 
 	// refusals is one row per sentinel at code on, each named for its
 	// answer, unique in the table it lands in, its handler returning the
@@ -564,7 +564,7 @@ func TestEachNewRowAnswersThroughTheServer(t *testing.T) {
 			"mount",
 			"nlm",
 			"nsm",
-		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets),
+		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets, nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -755,7 +755,7 @@ func TestEachNewRowAnswersThroughTheServer(t *testing.T) {
 func TestACompoundWithNoFilehandleAnswersNoFileHandle(t *testing.T) {
 	d := leakChecked(t)
 	mem := d.VFS.(*memory.Service)
-	ts := tables(d)
+	ts := tables(handlers(d))
 	members := ts.V4.Ops[1].Members
 
 	if _, taken := members.Ops[opAccess]; taken {
@@ -777,7 +777,7 @@ func TestACompoundWithNoFilehandleAnswersNoFileHandle(t *testing.T) {
 			"mount",
 			"nlm",
 			"nsm",
-		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets),
+		}, Network: "tcp", Protocol: protocol.New(ts, d.Budgets, nil),
 	})
 	if err != nil {
 		t.Fatal(err)
