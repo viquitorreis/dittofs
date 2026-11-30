@@ -878,7 +878,9 @@ type drained struct {
 	m            *metrics.Registry // the server's
 }
 
-func newDrained(t *testing.T, outer *core.ErrorTable, none uint32) *drained {
+func newDrained(
+	t *testing.T, outer *core.ErrorTable, none uint32, wraps ...func(core.Protocol) core.Protocol,
+) *drained {
 	t.Helper()
 	b := budgets()
 	adaptertest.CheckLeaks(t, b)
@@ -906,6 +908,9 @@ func newDrained(t *testing.T, outer *core.ErrorTable, none uint32) *drained {
 			tb.Errors = outer
 		}
 		p = r
+	}
+	for _, w := range wraps {
+		p = w(p)
 	}
 	l := core.Listener{Services: []string{"test"}, Network: "tcp", Protocol: p}
 	srv, err := core.NewServer(d, drainSnap(), l)
@@ -1133,4 +1138,52 @@ func movesEverywhere() *core.ErrorTable {
 		core.ErrorRow{Err: core.ErrDraining, NoReply: true},
 		core.ErrorRow{Err: core.ErrMoved, Status: testproto.StatusMoved},
 	)
+}
+
+// A member the drain refuses is not asked a third time: its hook, which would
+// refuse a third ask, is not heard, and the member is answered the drain's
+// error, here the Create's move signal, not the reply being too big (RFC 20
+// section 4.3).
+func TestADrainRefusedMemberIsNotAskedItsBoundAThirdTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := newDrained(t, nil, 0, func(p core.Protocol) core.Protocol {
+			return retable(p, func(op *core.Op, member bool) {
+				if !member || op.Code != testproto.OpCreate {
+					return
+				}
+
+				decode := op.Decode
+				op.Decode = func(b []byte, v core.Version) (core.Invocation, int, error) {
+					inv, n, err := decode(b, v)
+					bound, asks := inv.Bound, 0
+					inv.Bound = func(r *core.Request, room int) (int, bool) {
+						asks++
+						size, ok := bound(r, room)
+
+						return size, ok && asks < 3
+					}
+
+					return inv, n, err
+				}
+			})
+		})
+		d.compound(
+			testproto.Msg{Op: testproto.OpPutFH, Handle: d.root},
+			testproto.Msg{Op: testproto.OpCreate, Name: "f"},
+		)
+
+		rs, ok := d.answered()
+		if !ok || len(rs) != 1 {
+			t.Fatalf("the moved compound is answered %+v (%v)", rs, ok)
+		}
+
+		hd, res, err := testproto.Results(rs[0].Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if hd.Status != testproto.StatusMoved || len(res) != 2 || res[1].Status != testproto.StatusMoved {
+			t.Errorf("the compound is answered %d with %+v, want the Create's move signal, not the reply too big", hd.Status, res)
+		}
+	})
 }
