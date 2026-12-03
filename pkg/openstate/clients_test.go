@@ -116,6 +116,7 @@ func TestProtectedNameRefusesUnprovedDirectConnect(t *testing.T) {
 
 	u := nfs("a", 2, alice)
 	u.Proved = false
+	u.HeldID = id
 
 	if _, _, err := f.Connect(ctx, u, nil); !errors.Is(err, ErrClientInUse) {
 		t.Fatalf("unproved Connect with no proposal: %v, want ErrClientInUse", err)
@@ -167,8 +168,12 @@ func TestClientFoundByName(t *testing.T) {
 	if _, err := f.Propose(ctx, nfs("host-a", 1, bob), addr); !errors.Is(err, ErrClientInUse) {
 		t.Errorf("a proposal from another principal: %v, want ErrClientInUse", err)
 	}
-	if _, _, err := f.Connect(ctx, nfs("host-a", 1, bob), nil); !errors.Is(err, ErrClientInUse) {
-		t.Errorf("a one-step connect from another principal: %v, want ErrClientInUse", err)
+
+	other := nfs("host-a", 1, bob)
+
+	other.HeldID = id
+	if _, _, err := f.Connect(ctx, other, nil); !errors.Is(err, ErrClientInUse) {
+		t.Errorf("a connect with no proposal from another principal: %v, want ErrClientInUse", err)
 	}
 	if rec, err := f.Record(ctx, id); err != nil || rec.Pending != nil {
 		t.Errorf("after the refusals: pending %+v, %v; want none", rec.Pending, err)
@@ -285,12 +290,6 @@ func TestConfirmAfterExpiryIsStale(t *testing.T) {
 		},
 		"destroyed": func(t *testing.T, f *fixture, c Client, id entity.ClientID) {
 			if err := f.Destroy(ctx, Caller{Client: id, Principal: c.Owner}); err != nil {
-				t.Fatal(err)
-			}
-		},
-		"rebooted in one step": func(t *testing.T, f *fixture, c Client, _ entity.ClientID) {
-			c.Boot = [8]byte{2}
-			if _, _, err := f.Connect(ctx, c, nil); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -972,7 +971,9 @@ func TestSinkMayCallBack(t *testing.T) {
 	f.clock.advance(leasePeriod)
 	done = make(chan struct{})
 	go func() {
-		_, _, _ = f.Connect(ctx, nfs("host-a", 1, owner), nil)
+		rebind := nfs("host-a", 1, owner)
+		rebind.HeldID = id
+		_, _, _ = f.Connect(ctx, rebind, nil)
 		close(done)
 	}()
 	select {

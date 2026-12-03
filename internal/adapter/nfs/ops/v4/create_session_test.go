@@ -592,8 +592,9 @@ func TestCreateSessionSameNodeRace(t *testing.T) {
 }
 
 // A client record that is gone when the back channel registers its callbacks
-// is recreated by that Connect with the bytes the call holds: the owner's next
-// EXCHANGE_ID reads them, so they hold the record's sequence ID and reply.
+// is not recreated by that Connect: the call holds its client ID, which no
+// record has, so CREATE_SESSION is answered stale client and no record, and no
+// new client ID, is made for the name.
 func TestCreateSessionRecordGoneBeforeTheBackChannel(t *testing.T) {
 	rn := adaptertest.NewRunner(t)
 	n := newNode(t, rn, 7)
@@ -623,25 +624,13 @@ func TestCreateSessionRecordGoneBeforeTheBackChannel(t *testing.T) {
 
 	hold.Release()
 
-	if err := <-done; err != nil {
-		t.Fatalf("CREATE_SESSION answered %v, want the session", err)
+	if err := <-done; !errors.Is(err, &vfs.StateError{Kind: vfs.StateStaleClient}) {
+		t.Fatalf("CREATE_SESSION answered %v, want stale client", err)
 	}
 
-	got := n.do(t, plain(rn), args("c1", verifier2, 0, spNone()))
-	wantStatus(t, got, statusOK)
-
-	if f := field(got, offSeq); f != 7 {
-		t.Errorf("EXCHANGE_ID answered sequence %d, want 7: the record's own", f)
-	}
-
-	rec, err := rn.Mem.Record(t.Context(), plain(rn), clientID(got))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if d := decodeRecord(t, clientID(got), rec.Adapter); d.NFS4.SessionSeq != 6 ||
-		len(d.NFS4.SessionReply) == 0 {
-		t.Errorf("the recreated record holds %+v, want sequence 6 and its reply", d.NFS4)
+	_, found, _, err := rn.Mem.ClientByName(t.Context(), plain(rn), vfs.ProtocolNFSv4, []byte("c1"))
+	if err != nil || found {
+		t.Errorf("after the refused Connect: found %v, %v; want no record", found, err)
 	}
 }
 

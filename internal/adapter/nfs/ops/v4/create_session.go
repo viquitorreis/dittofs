@@ -504,7 +504,9 @@ func (h *Handlers) settle(
 // the callbacks with Connect: again, so the service sees the back channel the
 // session has, or for the first time on this node, where the client was
 // confirmed before and no Connect of this call ran. A confirm already ran its
-// Connect, so a session with no back channel makes none more (connected).
+// Connect, so a session with no back channel makes none more (connected). The
+// Connect names the client ID the session holds and creates no record: a
+// client that lapsed is answered stale client, and the caller starts over.
 func (h *Handlers) attach(
 	ctx context.Context,
 	r *core.Request,
@@ -531,6 +533,8 @@ func (h *Handlers) attach(
 	if connected && !back {
 		return nil
 	}
+
+	info.HeldID = sess.Client
 
 	_, _, err := h.VFS.Connect(ctx, r.Call, info, h.Callbacks(sess.Client, vfs.ProtocolNFSv4))
 

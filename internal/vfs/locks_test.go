@@ -28,6 +28,13 @@ func span(off, n uint64, exclusive bool) []vfs.LockRange {
 func (s *shares) connected(t *testing.T, c vfs.Call, info vfs.ClientInfo) (vfs.Call, *vfstest.Callbacks) {
 	t.Helper()
 	cb := &vfstest.Callbacks{}
+
+	if info.Recovery == entity.RecoverStatus || info.Recovery == entity.RecoverRefusal {
+		p, err := s.Propose(t.Context(), c, info) // a two-step client is made by its confirm
+		s.must(t, err)
+
+		info.Proposal = &p
+	}
 	id, _, err := s.Connect(t.Context(), c, info, cb)
 	s.must(t, err)
 	c.Client = id

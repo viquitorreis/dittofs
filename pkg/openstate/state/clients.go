@@ -22,6 +22,11 @@ type Client struct {
 	// client whose Recovery is notice and create none, answering not found
 	// when there is none.
 	Existing bool
+	// HeldID is an input of Connect: the client ID the caller claims to hold.
+	// A two-step client's Connect with no proposal rebinds only this ID, and
+	// a zero one is ErrInvalid; it is checked against the record's own ID and
+	// never stored in it, which is why it is not ClientRecord.ID.
+	HeldID entity.ClientID
 	// From is an input of Connect: the source address a new record of a
 	// client whose Recovery is notice is counted against.
 	From netip.Addr

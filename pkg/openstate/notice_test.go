@@ -120,10 +120,10 @@ func TestTheAdoptionIsReadByTheRecovery(t *testing.T) {
 
 	status := notice("st", 5)
 	status.Recovery = entity.RecoverStatus
-	s := f.connectAs(t, status)
+	s := f.connect(t, status)
 	status.Boot = [8]byte{}
-	if z := f.connectAs(t, status); z.Client == s.Client {
-		t.Errorf("a status client of NLM's kind under 5 then 0 kept ID %d, want a reboot", s.Client)
+	if z := f.connect(t, status); z == s {
+		t.Errorf("a status client of NLM's kind under 5 then 0 kept ID %d, want a reboot", s)
 	}
 }
 

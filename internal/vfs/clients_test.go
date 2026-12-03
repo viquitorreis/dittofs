@@ -810,7 +810,7 @@ func TestAnNFSv4ClientIsOwnedByItsMappedPrincipal(t *testing.T) {
 
 // A protected client's name is refused to its own principal unless the call
 // proves the machine (a ticket under integrity), at a Connect with no
-// proposal as at Propose; a call that proves it reboots the client.
+// proposal as at Propose; a call that proves it reboots the client by a confirm.
 func TestAProtectedClientsNameNeedsTheMachineProof(t *testing.T) {
 	s := newShares(t, nil, nil)
 	s.user(t, "alice", "1000", s.share, entity.AccessReadWrite)
@@ -831,15 +831,29 @@ func TestAProtectedClientsNameNeedsTheMachineProof(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	info.Proposal, info.Boot = nil, [8]byte{2}
+	info.Proposal, info.Boot, info.HeldID = nil, [8]byte{2}, id
 	if _, _, err := s.Connect(ctx, unproved, info, &vfstest.Callbacks{}); !clientInUse(err) {
 		t.Fatalf("an unproved Connect with a new Boot answered %v, want ClientInUse", err)
 	}
 	if rec, err := s.Record(ctx, proved, id); err != nil || rec.Boot != [8]byte{1} {
 		t.Fatalf("after the refusal: %+v, %v; want the record kept", rec, err)
 	}
+
+	again, _, err := s.Connect(ctx, proved, info, &vfstest.Callbacks{})
+	if !errors.Is(err, &vfs.StateError{Kind: vfs.StateStaleClient}) {
+		t.Fatalf("a proved Connect, new Boot, no proposal: id %d, %v; want StaleClient", again, err)
+	}
+
+	info.HeldID = 0
+
+	p2, err := s.Propose(ctx, proved, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info.Proposal = &p2
 	if again, _, err := s.Connect(ctx, proved, info, &vfstest.Callbacks{}); err != nil || again == id {
-		t.Fatalf("a proved Connect with a new Boot: id %d, %v; want a reboot to a new ID", again, err)
+		t.Fatalf("a proved confirm, new Boot: id %d, %v; want a reboot to a new ID", again, err)
 	}
 }
 
@@ -1683,5 +1697,59 @@ func TestAGrantIsNotSentToAHostWhoseRecordEnded(t *testing.T) {
 	}
 	if got := grantsSent(g.ccb); !slices.Equal(got, []bool{true}) {
 		t.Errorf("c, waiting behind b, was sent LockWaitOver granted %v after b's revoke, want one grant", got)
+	}
+}
+
+// A two-step client's Connect with no proposal rebinds the ID in info.HeldID
+// through the service: it answers that ID and registers the callbacks, a
+// missing ID is ErrInvalid and registers none, and an ID no record holds is
+// StaleClient, the ID unminted.
+func TestATwoStepConnectWithNoProposalRebindsTheHeldID(t *testing.T) {
+	s := newShares(t, nil, nil)
+	s.user(t, "alice", "1000", s.share, entity.AccessReadWrite)
+	ctx := t.Context()
+	as := s.as(t, 1000, inLab)
+	info := vfs.ClientInfo{
+		Protocol: entity.ProtocolNFSv4, Name: []byte("laptop"), Boot: [8]byte{1},
+		Recovery: entity.RecoverStatus,
+	}
+
+	p, err := s.Propose(ctx, as, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info.Proposal = &p
+
+	id, _, err := s.Connect(ctx, as, info, &vfstest.Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info.Proposal = nil
+
+	_, _, err = s.Connect(ctx, as, info, &vfstest.Callbacks{})
+	if !errors.Is(err, vfs.ErrInvalid) {
+		t.Errorf("a rebind holding no ID answered %v, want ErrInvalid", err)
+	}
+
+	info.HeldID = id
+	if got, _, err := s.Connect(ctx, as, info, &vfstest.Callbacks{}); err != nil || got != id {
+		t.Errorf("a rebind of ID %d answered %d, %v; want that ID", id, got, err)
+	}
+
+	gone := vfs.ClientInfo{
+		Protocol: entity.ProtocolNFSv4, Name: []byte("other"), Boot: [8]byte{1},
+		Recovery: entity.RecoverStatus, HeldID: id + 1,
+	}
+
+	_, _, err = s.Connect(ctx, as, gone, &vfstest.Callbacks{})
+	if !errors.Is(err, &vfs.StateError{Kind: vfs.StateStaleClient}) {
+		t.Errorf("a rebind of a name with no record answered %v, want StaleClient", err)
+	}
+
+	_, found, _, err := s.ClientByName(ctx, as, entity.ProtocolNFSv4, gone.Name)
+	if err != nil || found {
+		t.Errorf("after the refused rebind: found %v, %v; want no record", found, err)
 	}
 }

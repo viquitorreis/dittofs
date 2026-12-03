@@ -669,8 +669,17 @@ func TestConnectGrantsWaitersUnderOrder(t *testing.T) {
 			f.order.mu.Lock()
 			f.order.files = nil
 			f.order.mu.Unlock()
-			if _, _, err := f.Connect(ctx, nfs("host-a", tc.boot, alice), nil); err != nil {
-				t.Fatal(err)
+
+			if tc.lapse {
+				// a rebind of the lapsed ID expires it and is stale
+				rebind := nfs("host-a", tc.boot, alice)
+
+				rebind.HeldID = a.Client
+				if _, _, err := f.Connect(ctx, rebind, nil); !errors.Is(err, ErrStaleClient) {
+					t.Fatalf("a rebind of the lapsed ID: %v, want ErrStaleClient", err)
+				}
+			} else {
+				f.connect(t, nfs("host-a", tc.boot, alice))
 			}
 			if got := granted(t, f.sink.takeWaits()); len(got) != 1 || got[0] != "h" {
 				t.Fatalf("after the connect: granted %v, want h", got)

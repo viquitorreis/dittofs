@@ -53,7 +53,7 @@ func record(c vfs.Call, info vfs.ClientInfo, p entity.Principal) openstate.Clien
 	return openstate.Client{ClientRecord: entity.ClientRecord{
 		Protocol: info.Protocol, Name: info.Name, Boot: info.Boot,
 		Owner: p, Protect: info.Protect, Adapter: info.Adapter, Recovery: info.Recovery,
-	}, Existing: info.Existing, From: c.Identity.Client}
+	}, Existing: info.Existing, HeldID: info.HeldID, From: c.Identity.Client}
 }
 
 func (fs *Filesystem) Propose(ctx context.Context, c vfs.Call, info vfs.ClientInfo) (vfs.Proposal, error) {

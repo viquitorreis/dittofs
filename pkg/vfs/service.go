@@ -56,6 +56,12 @@ type Clients interface {
 	// the first nonzero Boot it is connected with, with no reboot, while any
 	// other change of Boot is a reboot; a Connect that keeps such a record
 	// writes the nonempty Adapter bytes it carries.
+	//
+	// A two-step client's (Recovery status or refusal) Connect with no
+	// Proposal never creates a record or reboots one: it rebinds info.HeldID,
+	// answers StateError StaleClient when the name has no record, or its
+	// record is lapsed or holds another ID or Boot, and ErrInvalid when
+	// HeldID is zero.
 	Connect(ctx context.Context, c Call, info ClientInfo, cb Callbacks) (ClientID, uint64, error)
 	// AddSession records this node's session, listing the node in the
 	// record's sessions with its entry's Gen raised, and writes next as the

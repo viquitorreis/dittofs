@@ -449,6 +449,7 @@ type ClientInfo struct {
 	Proposal *Proposal
 	Recovery RecoveryKind // how a loss of the client's state reaches it, the adapter's pick: status for NFSv4.1, refusal for NFSv4.0, reconnect for SMB, notice for NLM; Connect refuses a zero one ErrInvalid
 	Existing bool         // for Connect of a client whose Recovery is notice: find the name's current record and create none, ErrNotFound when there is none
+	HeldID   ClientID     // the ID a two-step client's Connect with no Proposal rebinds; zero is ErrInvalid
 }
 
 // RecoveryKind is how a loss of a client's state reaches it.
