@@ -242,15 +242,14 @@ func classifyTails(rd *reader, identity core.JournalID, named, unverified map[co
 				if len(confined) == 0 {
 					// decision: a range that names no record opens the
 					// journal rather than refusing it. The reconcile it
-					// owes is recorded on disk — this open's own reconcile
-					// record — and reported in Stats.Recovery.Owed, but
-					// nothing gates reads on that flag yet, so content a
-					// stable overwrite the range lost superseded reads as
-					// current until the engine's start-time reconcile
-					// (RFC 8 section 2.5) gates the journal's files on the
-					// debt. Withdrawn when the engine gates files on Owed;
-					// until it does, the ceiling is the open itself: the
-					// range is counted, its segment damaged, the loss
+					// owes is recorded on disk (this open's own reconcile
+					// record) and reported in Stats.Recovery.Owed. The
+					// engine serves no share of a journal that owes the
+					// reconcile until it runs one (RFC 8 section 2.5), so
+					// content a stable overwrite the range lost superseded
+					// is not read as current. Withdrawn when the engine runs
+					// the reconcile at start; the ceiling is the open
+					// itself: the range is counted, its segment damaged, the loss
 					// generation raised and the reconcile owed on disk, so
 					// no later open loses the debt —
 					// TestRFC28Reconcile_V6NeverServed pins the row red

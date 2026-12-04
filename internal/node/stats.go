@@ -511,13 +511,13 @@ var journalExcluded = map[string]exclusion{
 	// gauge read from one open's snapshot could answer false over a directory
 	// that still owes its reconcile. The durable record itself is the answer
 	// the engine's start-time reconcile reads, and a settled directory flips
-	// nothing an export would chart. Withdrawn when a journal_unreconciled
-	// condition or a series it demands lands.
+	// nothing an export would chart. The journal_unreconciled condition now
+	// reports the debt, so no series is needed for it.
 	"Recovery.Owed": {reason: "the flag rides the reconcile record on disk, not one open's snapshot; no series a gauge of this open could serve answers it"},
-	// decision: Counted and OwedReason qualify the owed flag — whether every
-	// counted range has its own reconciled record, and why the debt stands
-	// — so they carry no series while the flag carries none, under the same
-	// withdrawal: a journal_unreconciled condition or a series it demands.
+	// decision: Counted and OwedReason qualify the owed flag (whether every
+	// counted range has its own reconciled record, and why the debt stands),
+	// so they carry no series while the flag carries none, as the
+	// journal_unreconciled condition reports the debt.
 	"Recovery.Counted":    {reason: "qualifies the owed flag, which carries no series: whether every range the debt covers has its reconciled record rides those records on disk"},
 	"Recovery.OwedReason": {reason: "qualifies the owed flag, which carries no series: the reason a debt stands is read with the flag, never charted apart from it"},
 }

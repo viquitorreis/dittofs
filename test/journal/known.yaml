@@ -93,7 +93,7 @@
   status: fail
   fix: planned
   category: feature
-  reason: 'R27 and RFC 28 section 4.2''s own wording: the open''s half is green (the T7.17 withdrawal — the range counts, the journal opens, the reconcile is owed on disk), but the superseded v6 reads back as current until the engine''s start gates a journal owing a reconcile on Recovery.Owed: nothing in the journal package consumes the flag, so the fail-open the classing''s withdrawal marker states is pinned red here. Fixed by #6315''s epic-19 gate composes with the recording side (RFC 8 section 2.5).'
+  reason: 'R27 and RFC 28 section 4.2''s own wording: the open''s half is green (the T7.17 withdrawal: the range counts, the journal opens, the reconcile is owed on disk), but the superseded v6 reads back as current until the engine runs the reconcile at start: the journal package alone still returns it, and the engine only refuses the shares of a journal that owes the reconcile. Fixed by #6315''s epic-19 reconcile composing with the recording side (RFC 8 section 2.5).'
   issue: '#6315'
   message: 'the superseded v6 is served as current'
 
@@ -101,7 +101,7 @@
   status: fail
   fix: planned
   category: feature
-  reason: 'RFC 28 section 3.3''s lost synced tail, its lost-removal half: the journal''s half is green (the withdrawn lost-tail refusal — the tail is counted, the journal opens, the reconcile is owed on disk), but a truncate the device lost under a recorded mark leaves nothing on disk that says what it removed, so the content below it reads back until the engine''s start gates a journal owing a reconcile on running it. The exposure window is deliberate and named at the withdrawal''s decision markers in recovery/marks.go; it closes when #6315''s epic-19 gate composes (RFC 8 section 2.5).'
+  reason: 'RFC 28 section 3.3''s lost synced tail, its lost-removal half: the journal''s half is green (the withdrawn lost-tail refusal: the tail is counted, the journal opens, the reconcile is owed on disk), but a truncate the device lost under a recorded mark leaves nothing on disk that says what it removed, so the content below it reads back until the engine runs the reconcile at start; the engine only refuses the shares of a journal that owes it. The exposure window is deliberate and named at the withdrawal''s decision markers in recovery/marks.go; it closes when #6315''s epic-19 reconcile composes (RFC 8 section 2.5).'
   issue: '#6315'
   message: 'a lost truncate''s file served the content it removed'
 

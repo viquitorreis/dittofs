@@ -39,3 +39,19 @@
   fix: wontfix
   category: permanent
   reason: 'the real journal has no hook to hold a clone once its first chunk is staged, and none is added for a test: the case runs over the engine on the fake journal, whose next CloneTarget waits until released, and over Memory; this subject runs every other content case.'
+
+- test: TestRFC8A_SyncedLossReadsLost
+  message: 'retry shortly: frozen, want ErrLost'
+  status: fail
+  fix: planned
+  category: feature
+  reason: 'The engine refuses the shares of a journal that owes a metadata reconcile until it runs one, and a lost synced record sets that debt, so the share answers retry-later where the row wants the file read as lost. It goes green once the engine runs the reconcile at start.'
+  issue: '#6315'
+
+- test: TestRFC8A_TheJoin
+  message: 'read 4096 bytes at 8192: 0, vfs: retry shortly: frozen'
+  status: fail
+  fix: planned
+  category: feature
+  reason: 'The engine refuses the shares of a journal that owes a metadata reconcile until it runs one, and the lost synced write in this row sets that debt, so the read answers retry-later where the row wants the join served. It goes green once the engine runs the reconcile at start.'
+  issue: '#6315'

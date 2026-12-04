@@ -115,6 +115,10 @@ type Engine struct {
 	// would serve answers retry-later. mu guards it.
 	unsuitable bool
 
+	// owed is set when the journal opened owing a metadata reconcile: every
+	// share is refused, and so is any a Bind brings later. mu guards it.
+	owed bool
+
 	block   uint64 // the versions one raise of the version limit covers
 	raising raises // the version limit raises running
 
@@ -325,6 +329,7 @@ func (e *Engine) publishOpened(o *opened) {
 
 	e.health = o.stats
 	e.unsuitable = o.unsuitable
+	e.owed = o.owed
 
 	// The removals are posted once the table is published, and the loop runs
 	// them on its own goroutine, so Start never waits for a batch.

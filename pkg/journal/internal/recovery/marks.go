@@ -160,11 +160,9 @@ func runMarksRaise(ctx context.Context, _ Deps, _ *reader, st *State, _ core.Jou
 					// never the write under it. The ceiling is a lost
 					// removal — a truncate, deallocate, delete or clone the
 					// range held — whose effect only the engine's start-time
-					// reconcile can find, so the content it removed serves
-					// again until that start gates a journal owed a
-					// reconcile on running it. Overturned the day the
-					// engine's start gates the shares of a journal owed a
-					// reconcile on that reconcile.
+					// reconcile can find, so the engine serves no share of a
+					// journal owed a reconcile until it runs one. Withdrawn
+					// when the engine runs the reconcile at start.
 					countRange(&st.Tails, st.Kinds.Ranges, s, r.Off, r.End)
 				}
 			}
@@ -316,10 +314,8 @@ func runMarksLostTail(ctx context.Context, _ Deps, _ *reader, st *State, _ core.
 		// mark is a synced loss of its own. The ceiling is a lost removal
 		// — a truncate, deallocate, delete or clone the tail held — whose
 		// effect only the engine's start-time reconcile can find, so the
-		// content it removed serves again until that start gates a journal
-		// owed a reconcile on running it. Overturned the day the engine's
-		// start gates the shares of a journal owed a reconcile on that
-		// reconcile.
+		// engine serves no share of a journal owed a reconcile until it runs
+		// one. Withdrawn when the engine runs the reconcile at start.
 		// A range the raise counted below the mark's Through from this end
 		// on is the same loss — the torn head of the record the device lost
 		// the rest of — so it is counted once.

@@ -39,7 +39,9 @@ var (
 	errNotRaised = errors.New("engine: the start raise answered no incarnation for a served shard")
 	// errReconcileOwed refuses the shares of a journal that opened owing the
 	// metadata reconcile, which this version does not run (RFC 8 §2.5).
-	errReconcileOwed = errors.New("engine: the journal owes a metadata reconcile, which this version does not run")
+	errReconcileOwed = errors.New(
+		"engine: the journal owes a metadata reconcile, which this version does not run",
+	)
 )
 
 // unsuitableRetry is the interval of the retried open of a journal refused as
@@ -52,7 +54,8 @@ const unsuitableRetry = 30 * time.Second
 const unreadableRetry = 60 * time.Second
 
 // opened is what start steps 1 and 2 leave for Start to publish: the
-// journal with its version limit, nil when its device was refused; the share
+// journal with its version limit, nil when the journal did not open (a
+// journal that owes a reconcile is refused and stays open); the share
 // table; the shares refused and the conditions raised; and the shards step 2
 // raised.
 type opened struct {
@@ -67,6 +70,11 @@ type opened struct {
 	// itself at recovery: the shares stay unattached and the open is to be
 	// retried.
 	unsuitable bool
+
+	// owed is set when the journal opened owing the metadata reconcile: it
+	// stays open and its shares are refused for good, as no retry clears the
+	// debt.
+	owed bool
 
 	// tags is what the store records for each share's tag, read at step 1.
 	tags map[entity.ShareID]entity.TagRecord
@@ -142,6 +150,21 @@ func (e *Engine) openJournal(ctx context.Context, shares []Share, u *undo) (open
 	}
 
 	vl := newVersionLimit(j, marks{journal: id, gen: gen})
+
+	// decision: RFC 8 §2.5 gates each file until the reconcile visits it. No
+	// reconcile runs yet, so the whole journal is refused, kept open so a
+	// removed share's tag can still be forgotten and Close closes it, and
+	// with the tags kept, or the unclaimed-tag step would strand every
+	// share's. Withdraw it when the engine runs the reconcile at start.
+	if rec := j.Stats().Recovery; rec.Owed {
+		o := e.refuse(
+			dir, shares, tags, errReconcileOwed, unreconciledCondition(dir, expect, rec.Ranges),
+		)
+		o.journal, o.id, o.tags, o.owed = vl, expect, tags, true
+
+		return o, nil
+	}
+
 	o := opened{
 		journal: vl,
 		id:      expect,
@@ -402,8 +425,8 @@ func (e *Engine) retryInterval() time.Duration {
 
 // attachLate is one retried open and, when it succeeds, the late attach: the
 // start steps for the journal, whose shares are then published as Start's
-// are. It reports whether the retry is over, because the shares attached or
-// the engine is closing.
+// are. It reports whether the retry is over, because the shares attached, were
+// refused for good, or the engine is closing.
 //
 // The closed state Close sets is checked before the open, and again under the
 // lifecycle mutex before anything is published, so a retry inside Open when
@@ -428,6 +451,12 @@ func (e *Engine) attachLate(ctx context.Context, shares []Share) bool {
 
 	if o.journal == nil {
 		return e.retryRefused(&o)
+	}
+
+	// The lines come before the publish, as retryRefused's do, and before the
+	// lock: once published, Bind may write the map they read.
+	if o.owed {
+		e.logRefused(&o)
 	}
 
 	e.mu.Lock()
@@ -468,12 +497,7 @@ func (e *Engine) retryRefused(o *opened) bool {
 	// is logged at Warn, so an operator sees why the timer stopped. The lines
 	// come before the publish below, which is the event a caller waits on.
 	if !o.unsuitable {
-		for id, sh := range o.stats.Shares {
-			e.d.Logger.Warn(
-				"share refused by the retried open, which is not retried again",
-				"share", id, "device", sh.Device, "err", sh.Refused,
-			)
-		}
+		e.logRefused(o)
 	}
 
 	e.mu.Lock()
@@ -483,6 +507,16 @@ func (e *Engine) retryRefused(o *opened) bool {
 	e.unsuitable = o.unsuitable
 
 	return !o.unsuitable
+}
+
+// logRefused logs each share the retried open refused for good, at Warn.
+func (e *Engine) logRefused(o *opened) {
+	for id, sh := range o.stats.Shares {
+		e.d.Logger.Warn(
+			"share refused by the retried open, which is not retried again",
+			"share", id, "device", sh.Device, "err", sh.Refused,
+		)
+	}
 }
 
 // retryFailed records err, which stopped a retried open or its late attach,
@@ -686,6 +720,37 @@ func unsuitableCondition(dir string, id journal.JournalID, cause error) *Conditi
 		},
 		Cause:  cause,
 		Detail: fmt.Sprintf("the device's shares are not attached; the open is retried every %v", unsuitableRetry),
+	}
+}
+
+// unreconciledCondition is journal_unreconciled for the device dir, whose
+// journal opened owing a metadata reconcile this version does not run, and
+// names why: the ranges this open counted, or an earlier open's debt when it
+// counted none. No retry is armed: the debt is on disk.
+func unreconciledCondition(
+	dir string,
+	id journal.JournalID,
+	ranges []journal.NamedRange,
+) *Condition {
+	cause := "the debt comes from an earlier open"
+	if len(ranges) > 0 {
+		r := ranges[0]
+		cause = fmt.Sprintf(
+			"this open counted %d range(s) that name no record, the first in segment %v at bytes %d to %d",
+			len(ranges), r.Segment, r.Start, r.End,
+		)
+	}
+
+	return &Condition{
+		Name: conditionJournalUnreconciled,
+		Subject: Subject{
+			Scope: ScopeJournal,
+			ID:    hex.EncodeToString(id[:]),
+			Name:  dir,
+		},
+		Cause: errReconcileOwed,
+		Detail: cause + "; the device's shares are not served: " +
+			"content a damaged range replaced could read as current",
 	}
 }
 

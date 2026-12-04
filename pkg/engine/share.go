@@ -129,8 +129,9 @@ func (e *Engine) table() bindings {
 // lifecycle call on a share while one runs answers ErrDelay, which its caller
 // retries, and so does a Bind while Start runs, the share not attached yet; a
 // share being removed answers ErrStale. A share whose journal waits for a
-// retried open (RFC 8 §2.5) answers ErrDelay too. The lifecycle mutex is held
-// only to read and swap the table, never across I/O.
+// retried open (RFC 8 §2.5) answers ErrDelay too, and one whose journal owes a
+// metadata reconcile answers ErrUnavailable, every time. The lifecycle mutex
+// is held only to read and swap the table, never across I/O.
 func (e *Engine) Bind(ctx context.Context, s Share) error {
 	if err := validShare(s); err != nil {
 		return err
@@ -166,6 +167,11 @@ func (e *Engine) Bind(ctx context.Context, s Share) error {
 		e.mu.Unlock()
 
 		return errRemoved
+	case b == nil && e.owed:
+		e.health.Shares[s.ID] = ShareStats{Device: e.d.Devices[0], Refused: errReconcileOwed}
+		e.mu.Unlock()
+
+		return fmt.Errorf("engine: share %v: %w: %w", s.ID, errReconcileOwed, vfserr.ErrUnavailable)
 	case b == nil && len(e.journals) > 0 && e.health.Shares[s.ID].Refused != nil:
 		e.mu.Unlock()
 

@@ -456,9 +456,9 @@ type RecoveryStats struct {
 	// Owed says the metadata reconcile is owed: an unsettled reconcile
 	// record on disk, this open's own or an earlier one's, or the running
 	// journal's own steps keeping it. It stands until the settling record
-	// is durable. Nothing gates serves on it in this package; the engine's
-	// start-time reconcile (RFC 8 section 2.5) is the consumer that reads
-	// it.
+	// is durable. Nothing gates serves on it in this package; the engine
+	// refuses the shares of a journal that owes it until it runs the
+	// reconcile at start (RFC 8 section 2.5).
 	Owed bool
 
 	// Counted says every range the debt covers is counted: each has its

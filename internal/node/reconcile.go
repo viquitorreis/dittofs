@@ -214,8 +214,8 @@ type refusal struct {
 }
 
 // heldBackAtStart reports whether err, a Bind's refusal, is final until the
-// next start: ErrUnavailable for a share the engine's Stats names refused at
-// start (startRefusal), which no retry clears. Such a refusal is recorded
+// next start: ErrUnavailable for a share the engine's Stats names refused
+// (startRefusal), which no retry clears. Such a refusal is recorded
 // not to retry, so the share is bound again only once the share list moves.
 //
 // decision: the node still binds such a share once per share-list change,

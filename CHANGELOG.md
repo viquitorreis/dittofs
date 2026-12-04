@@ -90,6 +90,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The shares of a journal that owes a metadata reconcile are not served.** A
+  journal with damage that may have hidden a write or a removal still opens,
+  but its shares are refused under `journal_unreconciled`, until a version that
+  runs the reconcile. Before, they were served, and content already replaced or
+  removed could read as current.
 - **A size written with a leading zero is refused.** `"0512MiB"` or `"00B"` is
   no longer read, in the configuration file or in a setting. Write the number
   without the zero. A stored setting written that way holds its whole section
