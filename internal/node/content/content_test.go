@@ -214,6 +214,17 @@ func TestStartAndStop(t *testing.T) {
 	}
 }
 
+// conditionNamed is the condition named name among cs, and whether there is one.
+func conditionNamed(cs []engine.Condition, name string) (engine.Condition, bool) {
+	for _, c := range cs {
+		if c.Name == name {
+			return c, true
+		}
+	}
+
+	return engine.Condition{}, false
+}
+
 // plant writes the bytes of segment id into the device's journal directory.
 func (w wiring) plant(t *testing.T, id uint64, b []byte) {
 	t.Helper()
@@ -226,11 +237,12 @@ func (w wiring) plant(t *testing.T, id uint64, b []byte) {
 // An open that meets a record this journal never writes, a verifying record
 // whose version carries an epoch, fails Start: it is no refusal of the open,
 // no retry can clear it, so the engine raises no journal_open_refused and
-// arms no retry. The damage the open
-// once refused for, a named predecessor cut short, it now counts and opens
-// over: the whole missing end is a range that names no record, counted
-// against its reconcile record, and Start succeeds over the debt — nothing
-// of it is a refusal a retry can clear.
+// arms no retry. The damage the open once refused for, a named predecessor
+// cut short, it counts and opens over: the whole missing end is a range that
+// names no record, counted against its reconcile record, and Start succeeds.
+// The journal then owes the metadata reconcile, which this version does not
+// run, so the engine keeps the journal open and refuses its shares under
+// journal_unreconciled.
 func TestStartOverARecoveryRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -306,6 +318,17 @@ func TestStartOverARecoveryRefusal(t *testing.T) {
 			}
 			if len(st.Recovery.Ranges) == 0 {
 				t.Errorf("the whole missing end counts no range: Recovery.Ranges is empty, want the counted range")
+			}
+
+			c, ok := conditionNamed(w.e.Stats().Journals[w.dir].Conditions, "journal_unreconciled")
+			if !ok {
+				t.Error("journal_unreconciled was not raised over a journal that owes the reconcile")
+			} else if !strings.Contains(c.Detail, "this open counted 1 range(s) that name no record") {
+				t.Errorf("Detail = %q, want the counted range named", c.Detail)
+			}
+
+			if w.e.Stats().Shares[share.ID].Refused == nil {
+				t.Error("the share is not refused, want it refused: the debt is not served over")
 			}
 		})
 	}

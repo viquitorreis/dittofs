@@ -35,6 +35,7 @@ var (
 	ErrNotRecorded     = errNotRecorded
 	ErrUnidentified    = errUnidentified
 	ErrNotRaised       = errNotRaised
+	ErrReconcileOwed   = errReconcileOwed
 )
 
 // AppliedSettings is the settings the engine holds: what the last Apply it

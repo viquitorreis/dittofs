@@ -67,6 +67,7 @@ type FakeJournal struct {
 	recorded      []entity.SyncMark       // the marks MarksRecorded was last handed
 
 	readOnly journal.ReadOnlyState   // ReadOnly's state, reported by Stats
+	owed     bool                    // OweReconcile's: Stats reports the debt, which a reopen keeps
 	refusal  error                   // what a write answers once read-only
 	undone   map[journal.FileID]bool // ReadOnly's files: every Sync naming one answers the refusal
 
@@ -268,6 +269,7 @@ func (j *FakeJournal) Stats() journal.Stats {
 		NextVersion:    journal.Version{Counter: j.last + 1},
 		ReadOnly:       j.readOnly,
 		ReservedBytes:  j.reservedBytes,
+		Recovery:       journal.RecoveryStats{Owed: j.owed},
 	}
 
 	for tag, n := range j.held {
@@ -319,6 +321,16 @@ func (j *FakeJournal) Close() error {
 		h.closed = true
 	}
 	return nil
+}
+
+// OweReconcile makes the journal report the metadata reconcile as owed, as a
+// journal does that opened over a damaged range. The debt is on disk, so a
+// Reopen does not clear it.
+func (j *FakeJournal) OweReconcile() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.owed = true
 }
 
 // Reopen models the journal after a restart. It first closes what the

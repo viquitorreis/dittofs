@@ -37,6 +37,9 @@ var (
 	// errNotRaised fails a Start whose raise answered no incarnation for a
 	// shard it serves (RFC 8 §2.5, step 2).
 	errNotRaised = errors.New("engine: the start raise answered no incarnation for a served shard")
+	// errReconcileOwed refuses the shares of a journal that opened owing the
+	// metadata reconcile, which this version does not run (RFC 8 §2.5).
+	errReconcileOwed = errors.New("engine: the journal owes a metadata reconcile, which this version does not run")
 )
 
 // unsuitableRetry is the interval of the retried open of a journal refused as
