@@ -1,0 +1,3 @@
+# open_delegation4, by hand (RFC 8881 section 18.16.2): OPEN_DELEGATE_NONE, for an
+# OPEN that stated no preference and got no delegation.
+00000000                               # delegation_type: OPEN_DELEGATE_NONE

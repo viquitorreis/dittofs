@@ -69,6 +69,11 @@ const (
 	claimNull        = 0 // CLAIM_NULL
 	resultConfirm    = 2 // OPEN4_RESULT_CONFIRM
 	delegateNone     = 0 // OPEN_DELEGATE_NONE
+	delegateRead     = 1 // OPEN_DELEGATE_READ
+	delegateWrite    = 2 // OPEN_DELEGATE_WRITE
+	delegateNoneExt  = 3 // OPEN_DELEGATE_NONE_EXT
+	wndContention    = 1 // WND4_CONTENTION
+	wndResource      = 2 // WND4_RESOURCE
 	writeLock        = 2 // WRITE_LT
 	fileSync4        = 2 // FILE_SYNC4
 	fattr4Size       = 4 // FATTR4_SIZE
@@ -513,6 +518,39 @@ func parseCompound(t *testing.T, b []byte) reply4 {
 	return out
 }
 
+// OPEN's want for no delegation, and the widths of open_delegation4's fixed
+// parts (RFC 8881 sections 18.16.1 and 18.16.2).
+const (
+	wantNoDeleg = 0x0400           // OPEN4_SHARE_ACCESS_WANT_NO_DELEG
+	spaceLimit4 = 3 * wire.XDRUnit // limitby, then a filesize or nfs_modified_limit4
+	nfsace4Head = 3 * wire.XDRUnit // type, flag and access_mask before who
+)
+
+// skipDelegation reads the open_delegation4 that ends an OPEN's result (RFC
+// 8881 section 18.16.2).
+func skipDelegation(r *xdrReader) {
+	r.t.Helper()
+
+	switch d := r.word(); d {
+	case delegateNone:
+	case delegateRead, delegateWrite:
+		r.take(stateidLen + wire.XDRUnit) // the stateid and recall
+
+		if d == delegateWrite {
+			r.take(spaceLimit4)
+		}
+
+		r.take(nfsace4Head)
+		r.opaque()
+	case delegateNoneExt:
+		if why := r.word(); why == wndContention || why == wndResource {
+			r.word() // the push or signal promise
+		}
+	default:
+		r.t.Fatalf("an OPEN answered delegation type %d, which open_delegation4 does not define", d)
+	}
+}
+
 // skipResult reads past the result of op answered status.
 func skipResult(r *xdrReader, op, status uint32) {
 	r.t.Helper()
@@ -530,9 +568,7 @@ func skipResult(r *xdrReader, op, status uint32) {
 		r.take(stateidLen + changeInfo4 + wire.XDRUnit)
 		r.bitmap()
 
-		if d := r.word(); d != delegateNone {
-			r.t.Fatalf("an OPEN answered delegation type %d, want OPEN_DELEGATE_NONE", d)
-		}
+		skipDelegation(r)
 	case op == opOpenConfirm, op == opClose, op == opLock, op == opLockU:
 		r.take(stateidLen)
 	case op == codeRead:
@@ -1268,7 +1304,7 @@ func TestDestroyClientIDOfAClientHoldingAnOpenIsBusyOverLoopback(t *testing.T) {
 	n := newStateNode(t, only4)
 	file := putFH(n.file("f", []byte("held")))
 	c := n.client41(plainUID, "destroyer", 1, fewOps)
-	open := c.opened("f", "oo", shareAccessBoth)
+	open := c.opened("f", "oo", shareAccessBoth|wantNoDeleg) // a delegation would keep it busy
 
 	c.lone(destroySession4(c.sess)).want(t, "DESTROY_SESSION", nfs4OK)
 	c.lone(destroyClientID4(c.id)).want(t, "DESTROY_CLIENTID of a client holding an open", nfs4ErrClientIDBusy)

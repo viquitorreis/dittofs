@@ -16,7 +16,9 @@ import (
 	"github.com/cubbit/dittofs/internal/adapter/nfs/ops/cb"
 	"github.com/cubbit/dittofs/internal/adapter/nfs/protocol"
 	"github.com/cubbit/dittofs/internal/adapter/nfs/wire"
+	"github.com/cubbit/dittofs/pkg/metrics"
 	"github.com/cubbit/dittofs/pkg/vfs"
+	"github.com/cubbit/dittofs/pkg/vfs/vfstest"
 	"github.com/cubbit/dittofs/pkg/vfs/vfstest/memory"
 )
 
@@ -36,11 +38,14 @@ const (
 	anyKeep         = 2048
 )
 
-// callbackNode is a node over memory.New, its sessions on the service's
-// clock, that keeps every callbacks value a Connect registered, in order:
-// the values the tests call are the ones the service holds.
+// callbackNode is a node over memory.New, wrapped in faults, its sessions on
+// the service's clock, that keeps every callbacks value a Connect registered,
+// in order: the values the tests call are the ones the service holds.
 type callbackNode struct {
 	*stateNode
+
+	faults  *vfstest.FaultService
+	metrics *metrics.Registry
 
 	mu   sync.Mutex
 	vals []vfs.Callbacks
@@ -54,11 +59,13 @@ func newCallbackNode(t *testing.T) *callbackNode {
 
 	d := leakChecked(t)
 	mem := d.VFS.(*memory.Service)
+	faults := vfstest.Faults(mem)
+	d.VFS = faults
 	h := handlers(d)
 	h.Sessions = protocol.NewSessions(d.Budgets, mem.Clock, rand.Reader)
 	t.Cleanup(h.Owners.Close)
 
-	n := &callbackNode{}
+	n := &callbackNode{faults: faults, metrics: d.Metrics}
 	made := newCallbacks(h.Sessions, h.Owners)
 	h.Callbacks = func(cl vfs.ClientID, p vfs.Protocol, minor uint32) vfs.Callbacks {
 		v := made(cl, p, minor)

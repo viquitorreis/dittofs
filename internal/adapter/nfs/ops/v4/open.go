@@ -174,8 +174,7 @@ type openRes struct {
 }
 
 // openResOk is OPEN4resok: the open's stateid, the directory's change_info4,
-// the result flags, the attributes a create set, and the delegation, always
-// OPEN_DELEGATE_NONE here.
+// the result flags, the attributes a create set, and the delegation.
 type openResOk struct {
 	Stateid    stateid4
 	Cinfo      changeInfo
@@ -184,20 +183,13 @@ type openResOk struct {
 	Delegation openDelegation
 }
 
-// openDelegation is open_delegation4 with the one arm this server answers,
-// OPEN_DELEGATE_NONE.
-type openDelegation struct {
-	Type uint32   `xdr:"union"`
-	_    struct{} `xdr:"case=0"` // OPEN_DELEGATE_NONE
-}
-
 // shareMode translates share_access and share_deny at minor version v into
 // the access asked and the deny held: READ is read data and WRITE write data,
 // each with the attribute right RFC 7 section 7.7 implies, read or write
 // attributes, so a time set through the open is the open's grant's (RFC 21
 // section 11.4); a deny holds the data rights alone, the only ones a share
 // reservation judges, and never delete, which NFSv4 cannot spell. The want
-// part is checked and not answered, as no delegation is offered. It is
+// part is checked here and read by want and delegation. It is
 // errShareMode, never a truncation to the bits that fit, for an access
 // of neither READ nor WRITE, a bit the protocol does not define at v, a want
 // bit under NFSv4.0 among them, a want value past
@@ -328,11 +320,10 @@ func (h *Handlers) open(ctx context.Context, r *core.Request, a openArgs) (openR
 		// UNCHECKED4's truncation of the file that exists set its size alone.
 		ok.Attrset = maskOf(attrSize)
 	}
-	// decision: the delegation is OPEN_DELEGATE_NONE whatever want part
-	// share_access carried, though RFC 8881 section 18.16.3 asks a server
-	// that supports the want flags for OPEN_DELEGATE_NONE_EXT: this server
-	// offers no delegation and reads the want part only to refuse a value
-	// outside the protocol's set. Overturned when delegations are offered.
+
+	if ok.Delegation, err = delegation(res.Grant, a.ShareAccess&wantDelegMask); err != nil {
+		return openRes{}, err
+	}
 	return openRes{Ok: ok}, nil
 }
 
@@ -345,7 +336,8 @@ func (h *Handlers) open(ctx context.Context, r *core.Request, a openArgs) (openR
 // service refusing any other type with the TypeError the rows map (RFC 8881
 // section 18.16.4, RFC 7530 section 16.16.6); and for OPEN4_CREATE the
 // disposition and CreateArgs createRequest gives, the createattrs left to the
-// caller. It is errShareMode for a share reservation shareMode refuses,
+// caller, and the caching grant want gives for its want part. It is
+// errShareMode for a share reservation shareMode refuses,
 // errCreateHow for a create createRequest refuses or whose claim names no
 // file.
 //
@@ -366,7 +358,11 @@ func openRequest(v core.Version, cur vfs.Handle, a openArgs) (vfs.OpenRequest, e
 	if err != nil {
 		return vfs.OpenRequest{}, err
 	}
-	req := vfs.OpenRequest{Disposition: vfs.OpenExisting, Access: access, Deny: deny, RegularOnly: true}
+
+	req := vfs.OpenRequest{
+		Disposition: vfs.OpenExisting, Access: access, Deny: deny, RegularOnly: true,
+		Want: want(v, a.ShareAccess),
+	}
 	creates := a.How.Type != openNoCreate
 	if creates {
 		if req.Disposition, req.Create, err = createRequest(v, &a.How.Create); err != nil {

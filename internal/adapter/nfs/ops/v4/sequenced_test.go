@@ -475,7 +475,7 @@ func TestAnNFSv41OpenIsNeverAnsweredFromTheTable(t *testing.T) {
 	c := onSession(t, rn, "c41", 1)
 	args := openArgsOf(0, accessRead, denyNone, 0, "oo", byName("f"))
 	for _, name := range []string{"the first OPEN", "the second OPEN"} {
-		openedAs(t, name, k.do(c, 1, rn.Mem.Store.Root, codeOpen, args, openDue), flagPOSIX)
+		openedAny(t, name, k.do(c, 1, rn.Mem.Store.Root, codeOpen, args, openDue), flagPOSIX)
 	}
 }
 

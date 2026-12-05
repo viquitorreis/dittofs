@@ -70,16 +70,28 @@ const (
 // each at a code some minor version defines and no row of the table holds.
 var opSized, opReadish, opReadish2 = spareCodes()
 
+// standIns are the codes of NFSv4.2's LAYOUTSTATS and LAYOUTERROR, whose
+// rows answer NFS4ERR_NOTSUPP and which no budget test calls (RFC 7862
+// section 15): once too few defined codes are free of rows, a test member
+// takes one, its real row replaced.
+var standIns = []uint32{opLayoutStats, opLayoutError}
+
 // spareCodes answers three codes some minor version defines that no row of
-// the members' table holds, from the last down. A member reaches a test's row
-// only at a defined code, any other being read as OP_ILLEGAL, and every
-// defined code is one a row will serve, so the tests take whichever are free
-// and move off a code once a row lands there.
+// the members' table holds, from the last down, then the stand-ins. A member
+// reaches a test's row only at a defined code, any other being read as
+// OP_ILLEGAL, and every defined code is one a row will serve, so the tests
+// take whichever are free and move off a code once a row lands there.
 func spareCodes() (uint32, uint32, uint32) {
 	members := Table(&Handlers{}).Ops[wire.ProcCompound].Members
 	var spare []uint32
 	for code := uint32(opLast); code >= opFirst && len(spare) < 3; code-- {
 		if _, taken := members.Ops[code]; !taken {
+			spare = append(spare, code)
+		}
+	}
+
+	for _, code := range standIns {
+		if len(spare) < 3 {
 			spare = append(spare, code)
 		}
 	}
@@ -249,7 +261,7 @@ func budgetNodeOver(t *testing.T, svc vfs.Service, mem *memory.Service, rows ...
 		members := ts.Ops[wire.ProcCompound].Members
 
 		for _, row := range rows {
-			if _, taken := members.Ops[row.Code]; taken {
+			if _, taken := members.Ops[row.Code]; taken && !slices.Contains(standIns, row.Code) {
 				t.Fatalf("the members' table holds a row at %d: pick a code no row holds", row.Code)
 			}
 

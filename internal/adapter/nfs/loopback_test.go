@@ -225,11 +225,33 @@ var opSpare = func() uint32 {
 	panic("the members' table holds a row at every defined code")
 }()
 
+// standInMembers are the codes and names of NFSv4.2's LAYOUTSTATS and
+// LAYOUTERROR, whose rows answer NFS4ERR_NOTSUPP and which no test that puts
+// a stand-in member calls (RFC 7862 section 15): once too few defined codes
+// are free of rows, a stand-in member takes one, its real row removed first.
+var standInMembers = []struct {
+	code uint32
+	name string
+}{{65, "LAYOUTSTATS"}, {64, "LAYOUTERROR"}}
+
+// standIn answers the first stand-in code members still holds its real row
+// at, that row removed, and false once a test's row holds each.
+func standIn(members *core.OpTable) (uint32, bool) {
+	for _, m := range standInMembers {
+		if row, taken := members.Ops[m.code]; taken && row.Name == m.name {
+			delete(members.Ops, m.code)
+			return m.code, true
+		}
+	}
+
+	return 0, false
+}
+
 // spareMembers answers n member codes some minor version defines that no row
-// of members holds, from the last down. A member reaches a test's row only
-// at a defined code, any other being read as OP_ILLEGAL, and every defined
-// code is one a row will serve, so the test takes whichever are free when it
-// runs and moves off a code once a row lands there.
+// of members holds, from the last down, then the stand-ins. A member reaches
+// a test's row only at a defined code, any other being read as OP_ILLEGAL,
+// and every defined code is one a row will serve, so the test takes
+// whichever are free when it runs and moves off a code once a row lands there.
 func spareMembers(t *testing.T, members *core.OpTable, n int) []uint32 {
 	t.Helper()
 	var spare []uint32
@@ -237,6 +259,15 @@ func spareMembers(t *testing.T, members *core.OpTable, n int) []uint32 {
 		if _, taken := members.Ops[code]; !taken {
 			spare = append(spare, code)
 		}
+	}
+
+	for len(spare) < n {
+		code, ok := standIn(members)
+		if !ok {
+			break
+		}
+
+		spare = append(spare, code)
 	}
 	if len(spare) < n {
 		t.Fatalf("the members' table holds a row at all but %d defined codes, want %d spare", len(spare), n)

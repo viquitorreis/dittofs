@@ -1,0 +1,12 @@
+# open_delegation4, by hand (RFC 8881 section 18.16.2): OPEN_DELEGATE_WRITE for the
+# grant of shard 0x010203, grace instance 2 and token 0x1112131415161718.
+00000002                               # delegation_type: OPEN_DELEGATE_WRITE
+00000001                               # stateid.seqid: 1, the one a delegation keeps
+13010203 11121314 15161718             # stateid.other: type 3 (a grant) | instance 2 << 3, shard, token
+00000000                               # recall: false
+00000001                               # space_limit.limitby: NFS_LIMIT_SIZE
+ffffffff ffffffff                      # space_limit.filesize: the largest
+00000000                               # permissions.type: ACE4_ACCESS_ALLOWED_ACE_TYPE
+00000000                               # permissions.flag
+00000000                               # permissions.access_mask
+00000000                               # permissions.who: empty

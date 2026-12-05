@@ -24,6 +24,7 @@ const (
 	opCommit            = 5  // OP_COMMIT
 	opCreate            = 6  // OP_CREATE
 	opDelegPurge        = 7  // OP_DELEGPURGE
+	opDelegReturn       = 8  // OP_DELEGRETURN
 	opGetAttr           = 9  // OP_GETATTR
 	opGetFH             = 10 // OP_GETFH
 	opLink              = 11 // OP_LINK
@@ -151,6 +152,12 @@ func Table(h *Handlers) *core.OpTable {
 		core.Hooks[testStateidArgs]{Bound: testStateidBound}))
 	freeStateidRow := from(1, core.Row[freeStateidArgs, void](opFreeStateid, "FREE_STATEID", core.NeedsSession, h.freeStateid))
 	freeStateidRow.Role = core.RoleRelease
+	delegReturnRow := from(
+		0,
+		core.Row[delegreturnArgs, void](opDelegReturn, "DELEGRETURN", core.NeedsFH, h.delegreturn,
+			core.Hooks[delegreturnArgs]{Resolve: byHolder[delegreturnArgs]}),
+	)
+	delegReturnRow.Role = core.RoleRelease
 	unsupported := func(first core.Version, code uint32, name string) *core.Op {
 		return from(first, core.Row[illegalArgs, void](code, name, core.NeedsNothing, h.unsupported))
 	}
@@ -235,6 +242,7 @@ func Table(h *Handlers) *core.OpTable {
 			core.Hooks[releaseLockOwnerArgs]{Resolve: releaseLockOwnerResolve})),
 		testStateidRow,
 		freeStateidRow,
+		delegReturnRow,
 		unsupported(0, opOpenAttr, "OPENATTR"),
 		unsupported(0, opDelegPurge, "DELEGPURGE"),
 		unsupported(1, opSetSSV, "SET_SSV"),

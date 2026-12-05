@@ -1777,26 +1777,11 @@ func TestTheCoreRefusalsNoNFSv4OperationRaisesHaveARow(t *testing.T) {
 	}
 }
 
-// The operation codes some NFSv4 minor version defines, ACCESS (RFC 7530
-// section 16) through REMOVEXATTR (RFC 8276 section 8.4): only such a code
-// reaches a member's row, any other being read as OP_ILLEGAL.
-const (
-	firstOp = 3
-	lastOp  = 75
-)
-
 // free is the highest code some minor version defines that no row of the
-// members' table holds, where a stand-in member is put whichever rows have
-// landed.
+// members' table holds, else a stand-in code whose row it removes, where a
+// stand-in member is put whichever rows have landed.
 func (s *replayShape) free() uint32 {
-	members := s.ts.V4.Ops[procCompound].Members
-	for code := uint32(lastOp); code >= firstOp; code-- {
-		if _, taken := members.Ops[code]; !taken {
-			return code
-		}
-	}
-	s.t.Fatal("every code a minor version defines has a row: no stand-in member can be put")
-	return 0
+	return spareMembers(s.t, s.ts.V4.Ops[procCompound].Members, 1)[0]
 }
 
 // sessionCall is a COMPOUND of minor version 1 whose first operation is

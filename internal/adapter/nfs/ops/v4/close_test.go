@@ -88,7 +88,22 @@ var regularFile = vfs.CreateArgs{Kind: vfs.CreateRegular, Attrs: vfs.Attrs{}.Wit
 // an NFSv4.1 OPEN as c's owner "oo", and answers the stateid it answered.
 func opened41(t *testing.T, rn *adaptertest.Runner, c vfs.Call, name string, access uint32) []byte {
 	t.Helper()
-	return openedAs(t, "OPEN of "+name, member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, access, denyNone, 0, "oo", byName(name)), openDue), flagPOSIX)
+
+	return openedAny(
+		t,
+		"OPEN of "+name,
+		member(
+			t,
+			rn,
+			c,
+			1,
+			rn.Mem.Store.Root,
+			codeOpen,
+			openArgsOf(0, access, denyNone, 0, "oo", byName(name)),
+			openDue,
+		),
+		flagPOSIX,
+	)
 }
 
 // currentOf makes the stateid quoted r's current one, as a member before

@@ -53,15 +53,65 @@ func exclusive1(v [8]byte, attrs []byte) []byte {
 // naming set and OPEN_DELEGATE_NONE; it answers the stateid's bytes.
 func createdAs(t *testing.T, name string, got []byte, before, after uint64, rflags uint32, set ...int) []byte {
 	t.Helper()
+
+	s, d := created(t, name, got, before, after, rflags, set...)
+	if !bytes.Equal(d, words(delegNone)) {
+		t.Fatalf("%s: OPEN answered the delegation %x, want OPEN_DELEGATE_NONE", name, d)
+	}
+
+	return s
+}
+
+// createdAny is createdAs for an NFSv4.1 OPEN the service may offer a
+// delegation: it ends in any one open_delegation4.
+func createdAny(
+	t *testing.T,
+	name string,
+	got []byte,
+	before, after uint64,
+	rflags uint32,
+	set ...int,
+) []byte {
+	t.Helper()
+	s, _ := created(t, name, got, before, after, rflags, set...)
+
+	return s
+}
+
+// created checks got as createdAs does up to its attrset, then that one
+// open_delegation4 ends it, and answers the stateid's bytes and the
+// delegation's.
+func created(
+	t *testing.T,
+	name string,
+	got []byte,
+	before, after uint64,
+	rflags uint32,
+	set ...int,
+) (stateid, deleg []byte) {
+	t.Helper()
 	head := opHead(codeOpen, statusOK)
 	m := mask(set...)
 	tail := append(append(append(words(0), u64(before)...), u64(after)...), words(rflags, uint32(len(m)))...)
-	tail = append(append(tail, words(m...)...), words(0)...)
+	tail = append(tail, words(m...)...)
 	at := len(head) + stateidLen
-	if len(got) != at+len(tail) || !bytes.Equal(got[:len(head)], head) || !bytes.Equal(got[at:], tail) {
+
+	end := at + len(tail)
+	if len(got) < end || !bytes.Equal(got[:len(head)], head) || !bytes.Equal(got[at:end], tail) {
 		t.Fatalf("%s: OPEN answered %x, want NFS4_OK, a stateid, then %x", name, got, tail)
 	}
-	return got[len(head):at]
+
+	var d openDelegation
+	if n, err := d.DecodeWire(got[end:], 1); err != nil || n != len(got)-end {
+		t.Fatalf(
+			"%s: OPEN answered %x past attrset, %v, want one open_delegation4",
+			name,
+			got[end:],
+			err,
+		)
+	}
+
+	return got[len(head):at], got[end:]
 }
 
 // opening runs OPEN over args as c at minor version minor in directory dir,
@@ -141,6 +191,9 @@ func TestEachCreateModeAsksItsOpen(t *testing.T) {
 			continue
 		}
 		asks := vfs.OpenRequest{Dir: cur, Name: []byte("f"), Disposition: c.d, Create: c.ca, Access: vfs.WriteData | vfs.WriteAttributes, RegularOnly: true, Reclaim: c.claim == "CLAIM_DELEGATE_PREV"}
+		if c.minor > 0 {
+			asks.Want = vfs.GrantRead | vfs.GrantWrite // no preference stated
+		}
 		if err != nil || !reflect.DeepEqual(req, asks) {
 			t.Errorf("%s: asks %+v, %v; want %+v", name, req, err, asks)
 		}
@@ -163,9 +216,39 @@ func TestAnUncheckedOpenCreatesOrOpens(t *testing.T) {
 	past := time.Unix(315_532_800, 123_456_789)
 
 	before := change(t, rn, root)
-	attrs := fattrVals(append(append(u64(5), words(0o640)...), clientTime(past)...), bitSize, bitMode, bitTimeModifySet)
-	got, fh := opening(t, rn, c, 1, root, openCreateArgs(0, accessWrite, denyNone, 0, "oo", withAttrs(modeUnchecked, attrs), byName("n")), openDue)
-	createdAs(t, "the create", got, before, change(t, rn, root), flagPOSIX, bitMode, bitTimeModifySet)
+	attrs := fattrVals(
+		append(append(u64(5), words(0o640)...), clientTime(past)...),
+		bitSize,
+		bitMode,
+		bitTimeModifySet,
+	)
+	got, fh := opening(
+		t,
+		rn,
+		c,
+		1,
+		root,
+		openCreateArgs(
+			0,
+			accessWrite,
+			denyNone,
+			0,
+			"oo",
+			withAttrs(modeUnchecked, attrs),
+			byName("n"),
+		),
+		openDue,
+	)
+	createdAny(
+		t,
+		"the create",
+		got,
+		before,
+		change(t, rn, root),
+		flagPOSIX,
+		bitMode,
+		bitTimeModifySet,
+	)
 	made, nf, err := rn.Mem.Lookup(t.Context(), rn.Mem.Admin(), root, []byte("n"))
 	if err != nil || !bytes.Equal(fh, made) || nf.Mode&0o7777 != 0o640 || !nf.Modify.Equal(past) || nf.Size != 0 {
 		t.Errorf("the new file %x: mode %o, modify %v, size %d, %v; want current %x, 640, %v and 0", made, nf.Mode, nf.Modify, nf.Size, err, fh, past)
@@ -182,7 +265,7 @@ func TestAnUncheckedOpenCreatesOrOpens(t *testing.T) {
 		{"a size of 0", fattrVals(u64(0), bitSize), 0, []int{bitSize}},
 	} {
 		got, fh := opening(t, rn, c, 1, root, openCreateArgs(0, accessWrite, denyNone, 0, "oo", withAttrs(modeUnchecked, w.attrs), byName("f")), openDue)
-		openedAs(t, "the open with "+w.name, got, flagPOSIX, w.set...)
+		openedAny(t, "the open with "+w.name, got, flagPOSIX, w.set...)
 		if g := file(t, rn, f); !bytes.Equal(fh, f) || g.Mode&0o7777 != 0o644 || g.Size != w.size {
 			t.Errorf("the open with %s: current %x, mode %o, size %d; want %x, 644 and %d", w.name, fh, g.Mode, g.Size, f, w.size)
 		}
@@ -190,9 +273,9 @@ func TestAnUncheckedOpenCreatesOrOpens(t *testing.T) {
 }
 
 // An UNCHECKED4 OPEN asking read alone whose size of zero truncates its file
-// holds read alone, the truncate's write right decided but not held: another
-// owner's OPEN denying write beside it is granted (RFC 8881 section 18.16.3,
-// RFC 21 section 11.4).
+// holds read alone, the truncate's write right decided but not held: it is
+// offered no write delegation, and another owner's OPEN denying write beside
+// it is granted (RFC 8881 section 18.16.3, RFC 21 section 11.4).
 func TestATruncatingReadOpenHoldsReadAlone(t *testing.T) {
 	rn := adaptertest.NewRunner(t)
 	root := rn.Mem.Store.Root
@@ -201,12 +284,16 @@ func TestATruncatingReadOpenHoldsReadAlone(t *testing.T) {
 	c := onSession(t, rn, "c", 1)
 	truncating := withAttrs(modeUnchecked, fattrVals(u64(0), bitSize))
 	got, _ := opening(t, rn, c, 1, root, openCreateArgs(0, accessRead, denyNone, 0, "o1", truncating, byName("f")), openDue)
-	openedAs(t, "the truncating read open", got, flagPOSIX, bitSize)
+
+	_, d := created(t, "the truncating read open", got, 0, 0, flagPOSIX, bitSize)
+	if bytes.HasPrefix(d, words(delegWrite)) {
+		t.Errorf("the truncating read open answered the delegation %x, want no write one", d)
+	}
 	if size := file(t, rn, f).Size; size != 0 {
 		t.Errorf("the file after the truncating open: size %d, want 0", size)
 	}
 	got, _ = opening(t, rn, c, 1, root, openArgsOf(0, accessRead, denyWrite, 0, "o2", byName("f")), openDue)
-	openedAs(t, "another owner's open denying write", got, flagPOSIX)
+	openedAny(t, "another owner's open denying write", got, flagPOSIX)
 }
 
 // A GUARDED4 OPEN creates a missing name as UNCHECKED4 does, its owner string
@@ -227,7 +314,7 @@ func TestAGuardedOpenCreatesOrIsExist(t *testing.T) {
 	attrs := fattrVals(append(words(0o604), opaque([]byte(owner.Text))...), bitMode, bitOwner)
 	before := change(t, rn, root)
 	got, _ := opening(t, rn, c, 1, root, openCreateArgs(0, accessRead, denyNone, 0, "oo", withAttrs(modeGuarded, attrs), byName("g")), adaptertest.Expect{Call: vfs.OpOpen, NamesPrincipal: true})
-	createdAs(t, "the create", got, before, change(t, rn, root), flagPOSIX, bitMode, bitOwner)
+	createdAny(t, "the create", got, before, change(t, rn, root), flagPOSIX, bitMode, bitOwner)
 	if _, g, err := rn.Mem.Lookup(t.Context(), rn.Mem.Admin(), root, []byte("g")); err != nil || g.Mode&0o7777 != 0o604 || g.Owner != alice {
 		t.Errorf("the new file's mode %o, owner %v, %v; want 604 and alice %v", g.Mode, g.Owner, err, alice)
 	}
@@ -256,13 +343,14 @@ func TestAnExclusiveOpensRetransmissionAnswersTheCreate(t *testing.T) {
 	before := change(t, rn, root)
 	got, made := opening(t, rn, c, 1, root, args, openDue)
 	after := change(t, rn, root)
-	createdAs(t, "the create", got, before, after, flagPOSIX)
+	createdAny(t, "the create", got, before, after, flagPOSIX)
 	x := file(t, rn, made)
 	if !bytes.Equal(x.CreateVerifier, v[:]) || !x.Access.Equal(x.Birth) || !x.Modify.Equal(x.Birth) {
 		t.Errorf("the new file's verifier %x, access %v, modify %v; want %x and both its birth, %v", x.CreateVerifier, x.Access, x.Modify, v, x.Birth)
 	}
 	got, again := opening(t, rn, c, 1, root, args, openDue)
-	s := createdAs(t, "the retransmission", got, after, after, flagPOSIX)
+
+	s := createdAny(t, "the retransmission", got, after, after, flagPOSIX)
 	if !bytes.Equal(again, made) {
 		t.Errorf("the retransmission made %x current, want %x", again, made)
 	}
@@ -294,8 +382,25 @@ func TestAnExclusive41OpenSetsItsAttributesAndKeepsItsVerifier(t *testing.T) {
 	past := time.Unix(315_532_800, 123_456_789)
 	attrs := fattrVals(append(words(0o600), clientTime(past)...), bitMode, bitTimeModifySet)
 	before := change(t, rn, root)
-	got, made := opening(t, rn, c, 1, root, openCreateArgs(0, accessWrite, denyNone, 0, "oo", exclusive1(v, attrs), byName("x")), openDue)
-	createdAs(t, "the create", got, before, change(t, rn, root), flagPOSIX, bitMode, bitTimeModifySet)
+	got, made := opening(
+		t,
+		rn,
+		c,
+		1,
+		root,
+		openCreateArgs(0, accessWrite, denyNone, 0, "oo", exclusive1(v, attrs), byName("x")),
+		openDue,
+	)
+	createdAny(
+		t,
+		"the create",
+		got,
+		before,
+		change(t, rn, root),
+		flagPOSIX,
+		bitMode,
+		bitTimeModifySet,
+	)
 	x := file(t, rn, made)
 	if !bytes.Equal(x.CreateVerifier, v[:]) || x.Mode&0o7777 != 0o600 || !x.Modify.Equal(past) || !x.Access.Equal(x.Birth) {
 		t.Errorf("the new file's verifier %x, mode %o, modify %v, access %v; want %x, 600, %v and its birth %v", x.CreateVerifier, x.Mode, x.Modify, x.Access, v, past, x.Birth)
@@ -359,7 +464,7 @@ func TestAnOpensCreateAppliesItsACL(t *testing.T) {
 	} {
 		before := change(t, f.rn, root)
 		got, made := opening(t, f.rn, c, 1, root, openCreateArgs(0, accessWrite, denyNone, 0, "oo", w.how, byName(w.file)), openDue)
-		createdAs(t, w.name, got, before, change(t, f.rn, root), flagPOSIX, w.set...)
+		createdAny(t, w.name, got, before, change(t, f.rn, root), flagPOSIX, w.set...)
 		acl := f.stored(t, made)
 		switch {
 		case w.entries != nil && !slices.Equal(acl.Entries, w.entries):
@@ -431,7 +536,15 @@ func TestTheModeUmaskRowOnAnOpen(t *testing.T) {
 		before := change(t, f.rn, dir)
 		args := openCreateArgs(0, accessWrite, denyNone, 0, "oo", withAttrs(modeUnchecked, fattrVals(modeUmask4(0o666, 0o022), bitModeUmask)), byName("f"))
 		got, made := opening(t, f.rn, c, 2, dir, args, openDue)
-		createdAs(t, "the OPEN with mode_umask", got, before, change(t, f.rn, dir), flagPOSIX, bitModeUmask)
+		createdAny(
+			t,
+			"the OPEN with mode_umask",
+			got,
+			before,
+			change(t, f.rn, dir),
+			flagPOSIX,
+			bitModeUmask,
+		)
 		return made, file(t, f.rn, made)
 	}
 
@@ -495,8 +608,33 @@ func TestAnOpensCreateWithADACLTakesItsModeFromTheList(t *testing.T) {
 	dacl := acl41(0, aceBytes(ace4Allow, 0, mask4Read|mask4Write, "OWNER@"), aceBytes(ace4Allow, ace4Group, mask4Write, "GROUP@"))
 	attrs := fattrVals(append(bytes.Clone(dacl), modeUmask4(0o644, 0o022)...), bitDACL, bitModeUmask)
 	before := change(t, f.rn, dir)
-	got, made := opening(t, f.rn, c, 2, dir, openCreateArgs(0, accessWrite, denyNone, 0, "oo", withAttrs(modeGuarded, attrs), byName("made")), adaptertest.Expect{Call: vfs.OpOpen, NamesPrincipal: true})
-	createdAs(t, "the OPEN with a dacl and mode_umask", got, before, change(t, f.rn, dir), flagPOSIX, bitDACL, bitModeUmask)
+	got, made := opening(
+		t,
+		f.rn,
+		c,
+		2,
+		dir,
+		openCreateArgs(
+			0,
+			accessWrite,
+			denyNone,
+			0,
+			"oo",
+			withAttrs(modeGuarded, attrs),
+			byName("made"),
+		),
+		adaptertest.Expect{Call: vfs.OpOpen, NamesPrincipal: true},
+	)
+	createdAny(
+		t,
+		"the OPEN with a dacl and mode_umask",
+		got,
+		before,
+		change(t, f.rn, dir),
+		flagPOSIX,
+		bitDACL,
+		bitModeUmask,
+	)
 	if mode := file(t, f.rn, made).Mode; mode&0o070 != 0o020 {
 		t.Errorf("the file opened with a dacl granting GROUP@ write data has group bits %o, want 020 from the list", mode&0o070)
 	}
@@ -524,7 +662,16 @@ func TestAnOpensCreateTimeACLKeepsTheInheritedAuditList(t *testing.T) {
 
 	before := change(t, f.rn, dir)
 	got, made := open("acl", fattrVals(aces(ownerRWBytes), bitACL))
-	createdAs(t, "alice's OPEN with an acl holding no audit entry", got, before, change(t, f.rn, dir), flagPOSIX, bitACL)
+	createdAny(
+		t,
+		"alice's OPEN with an acl holding no audit entry",
+		got,
+		before,
+		change(t, f.rn, dir),
+		flagPOSIX,
+		bitACL,
+	)
+
 	if acl, kept := f.stored(t, made), []vfs.ACE{inheritedByFile(inheritedAudit)}; !slices.Equal(acl.Entries, []vfs.ACE{ownerRW}) || !slices.Equal(acl.Audit, kept) {
 		t.Errorf("the new file holds %+v and audit %+v, want the access list sent and the inherited audit entry %+v", acl.Entries, acl.Audit, kept)
 	}
@@ -557,9 +704,9 @@ func TestAnExclusive41OpenWithAnACLIsRetransmittedAsItsCreate(t *testing.T) {
 	before := change(t, f.rn, root)
 	got, made := opening(t, f.rn, c, 1, root, args, openDue)
 	after := change(t, f.rn, root)
-	createdAs(t, "the create", got, before, after, flagPOSIX, bitACL)
+	createdAny(t, "the create", got, before, after, flagPOSIX, bitACL)
 	got, again := opening(t, f.rn, c, 1, root, args, openDue)
-	createdAs(t, "the retransmission", got, after, after, flagPOSIX, bitACL)
+	createdAny(t, "the retransmission", got, after, after, flagPOSIX, bitACL)
 	if !bytes.Equal(again, made) {
 		t.Errorf("the retransmission made %x current, want %x", again, made)
 	}

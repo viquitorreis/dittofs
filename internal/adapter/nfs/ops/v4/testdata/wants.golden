@@ -1,0 +1,52 @@
+# OPEN's share_access word -> the caching grant asked and, with none given,
+# the open_delegation4 answered (RFC 8881 section 18.16.1 for the want values,
+# 0x0000 no preference through 0x0500 cancel, beside the access bits 0x1 read,
+# 0x2 write and 0x3 both; section 18.16.3 for a named want read regardless of
+# the access; section 18.16.2 for the answer; RFC 21 section 5.3 for no
+# delegation under NFSv4.0). Written by hand, never by the code under test.
+# One line each: the minor version, the share_access word in hex, the grant
+# kind asked ("read+write", "read" or "none") and the answer with no grant
+# ("none", or "none-ext" and its reason: "not-wanted", "cancelled",
+# "contention"). Under NFSv4.0 OPEN refuses any want bit before it asks
+# (shareMode), and NFSv4.0's open_delegation4 has no NONE_EXT arm, so the
+# minor 0 rows with a want bit are never answered: they pin only that want()
+# asks no grant whatever the word. "#" begins a comment.
+0 0003 none       none
+0 0001 none       none
+0 0103 none       none-ext contention
+0 0101 none       none-ext contention
+0 0203 none       none-ext contention
+0 0201 none       none-ext contention
+0 0303 none       none-ext contention
+0 0301 none       none-ext contention
+0 0403 none       none-ext not-wanted
+0 0401 none       none-ext not-wanted
+0 0503 none       none-ext cancelled
+0 0501 none       none-ext cancelled
+0 0002 none       none
+1 0003 read+write none
+1 0001 read       none
+1 0103 read       none-ext contention
+1 0101 read       none-ext contention
+1 0203 read+write none-ext contention
+1 0201 read+write none-ext contention
+1 0303 read+write none-ext contention
+1 0301 read+write none-ext contention
+1 0403 none       none-ext not-wanted
+1 0401 none       none-ext not-wanted
+1 0503 none       none-ext cancelled
+1 0501 none       none-ext cancelled
+1 0002 read+write none
+2 0003 read+write none
+2 0001 read       none
+2 0103 read       none-ext contention
+2 0101 read       none-ext contention
+2 0203 read+write none-ext contention
+2 0201 read+write none-ext contention
+2 0303 read+write none-ext contention
+2 0301 read+write none-ext contention
+2 0403 none       none-ext not-wanted
+2 0401 none       none-ext not-wanted
+2 0503 none       none-ext cancelled
+2 0501 none       none-ext cancelled
+2 0002 read+write none

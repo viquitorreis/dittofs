@@ -173,6 +173,13 @@ func openedAs(t *testing.T, name string, got []byte, rflags uint32, set ...int) 
 	return createdAs(t, name, got, 0, 0, rflags, set...)
 }
 
+// openedAny is openedAs for an NFSv4.1 OPEN the service may offer a
+// delegation: it ends in any one open_delegation4.
+func openedAny(t *testing.T, name string, got []byte, rflags uint32, set ...int) []byte {
+	t.Helper()
+	return createdAny(t, name, got, 0, 0, rflags, set...)
+}
+
 // refusedAs checks got is OPEN's failure with status s and nothing past it.
 func refusedAs(t *testing.T, name string, got []byte, s uint32) {
 	t.Helper()
@@ -273,16 +280,26 @@ func TestEachSharePairOpensAsTheGoldenFile(t *testing.T) {
 		name := fmt.Sprintf("line %d: minor %d, %#x and %#x", i, l.minor, l.access, l.deny)
 		file := fmt.Sprintf("f%d", i)
 		newFile(t, rn, file, vfs.CreateArgs{Kind: vfs.CreateRegular, Attrs: vfs.Attrs{}.WithMode(0o644)})
-		c, id, rflags, refused := c41, vfs.ClientID(0x0123456789), uint32(flagPOSIX), adaptertest.Expect{}
+
+		c, id, rflags := c41, vfs.ClientID(0x0123456789), uint32(flagPOSIX)
+		refused, opened := adaptertest.Expect{}, openedAny
+
 		if l.minor == 0 {
-			c, id, rflags, refused = rn.Mem.Admin(), cl, flagConfirm|flagPOSIX, refuseDue
+			c, id, rflags = rn.Mem.Admin(), cl, flagConfirm|flagPOSIX
+			refused, opened = refuseDue, openedAs
 		}
 		args := openArgsOf(1, l.access, l.deny, id, file, byName(file))
 		if l.inval {
 			refusedAs(t, name, member(t, rn, c, l.minor, rn.Mem.Store.Root, codeOpen, args, refused), statusInval)
 			continue
 		}
-		openedAs(t, name, member(t, rn, c, l.minor, rn.Mem.Store.Root, codeOpen, args, openDue), rflags)
+
+		opened(
+			t,
+			name,
+			member(t, rn, c, l.minor, rn.Mem.Store.Root, codeOpen, args, openDue),
+			rflags,
+		)
 	}
 }
 
@@ -299,8 +316,37 @@ func TestTheShareReservationReachesTheService(t *testing.T) {
 	d, hs := ownedDir(t, rn, "f", "g")
 	f := hs[0]
 	c := onSession(t, rn, "c", 1)
-	s := openedAs(t, "f: read, deny both", member(t, rn, c, 1, d, codeOpen, openArgsOf(0, accessRead, denyBoth, 0, "of", byName("f")), openDue), flagPOSIX)
-	openedAs(t, "g: read, deny write", member(t, rn, c, 1, d, codeOpen, openArgsOf(0, accessRead, denyWrite, 0, "og", byName("g")), openDue), flagPOSIX)
+	// Each OPEN asks no delegation, which an SMB open beside it would recall.
+	s := openedAny(
+		t,
+		"f: read, deny both",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			d,
+			codeOpen,
+			openArgsOf(0, accessRead|wantNone, denyBoth, 0, "of", byName("f")),
+			openDue,
+		),
+		flagPOSIX,
+	)
+	openedAny(
+		t,
+		"g: read, deny write",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			d,
+			codeOpen,
+			openArgsOf(0, accessRead|wantNone, denyWrite, 0, "og", byName("g")),
+			openDue,
+		),
+		flagPOSIX,
+	)
 	smb := smbCall(t, rn, 2)
 	for _, w := range []struct {
 		file, name string
@@ -349,7 +395,7 @@ func TestAnOpenAsksOnlyTheRightsItsAccessNames(t *testing.T) {
 	} {
 		got := member(t, rn, a, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, w.access, denyNone, 0, strconv.Itoa(i), byName(w.file)), openDue)
 		if w.want == statusOK {
-			openedAs(t, w.name, got, flagPOSIX)
+			openedAny(t, w.name, got, flagPOSIX)
 			continue
 		}
 		refusedAs(t, w.name, got, w.want)
@@ -375,8 +421,32 @@ func TestAnOpenForWriteHoldsWriteAttributes(t *testing.T) {
 		{"for read", accessRead, statusAccess},
 		{"for write", accessWrite, statusOK},
 	} {
-		s := openedAs(t, w.name, member(t, rn, a, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, w.access, denyNone, 0, w.name, byName("f")), openDue), flagPOSIX)
-		got := member(t, rn, a, 1, f, codeSetAttr, append(bytes.Clone(s), fattrVals(clientTime(past), bitTimeModifySet)...), setattrDue)
+		s := openedAny(
+			t,
+			w.name,
+			member(
+				t,
+				rn,
+				a,
+				1,
+				rn.Mem.Store.Root,
+				codeOpen,
+				openArgsOf(0, w.access, denyNone, 0, w.name, byName("f")),
+				openDue,
+			),
+			flagPOSIX,
+		)
+
+		got := member(
+			t,
+			rn,
+			a,
+			1,
+			f,
+			codeSetAttr,
+			append(bytes.Clone(s), fattrVals(clientTime(past), bitTimeModifySet)...),
+			setattrDue,
+		)
 		if statusOf(got) != w.want {
 			t.Errorf("%s: SETATTR of time_modify through the open answered %x, want status %d", w.name, got, w.want)
 		}
@@ -465,6 +535,9 @@ func TestEachClaimMapsAsTheGoldenFile(t *testing.T) {
 		}
 		req, err := openRequest(l.minor, cur, a)
 		asks := vfs.OpenRequest{Disposition: vfs.OpenExisting, Access: vfs.ReadData | vfs.ReadAttributes, RegularOnly: true, H: cur, Reclaim: l.reclaim}
+		if l.minor > 0 {
+			asks.Want = vfs.GrantRead // no preference stated, read alone asked
+		}
 		if l.byName {
 			asks.H, asks.Dir, asks.Name = nil, cur, []byte("f")
 		}
@@ -491,9 +564,10 @@ func TestEachClaimOpensItsFile(t *testing.T) {
 			continue
 		}
 		name := fmt.Sprintf("%s at minor %d", l.claim, l.minor)
-		c, rflags := c41, uint32(flagPOSIX)
+
+		c, rflags, opened := c41, uint32(flagPOSIX), openedAny
 		if l.minor == 0 {
-			c, rflags = rn.Mem.Admin(), flagConfirm|flagPOSIX
+			c, rflags, opened = rn.Mem.Admin(), flagConfirm|flagPOSIX, openedAs
 		}
 		from := f
 		if l.byName {
@@ -510,7 +584,8 @@ func TestEachClaimOpensItsFile(t *testing.T) {
 			}
 			continue
 		}
-		s := openedAs(t, name, got, rflags)
+
+		s := opened(t, name, got, rflags)
 		if !bytes.Equal(cur.FH, f) || !cur.HasStateid || !bytes.Equal(quoteCur(cur.Stateid), s) {
 			t.Errorf("%s: left %+v current, want %v with the stateid answered, %x", name, cur, f, s)
 		}
@@ -533,7 +608,20 @@ func TestTheStateidAnOpenAnswersIsTheOneAReadReaches(t *testing.T) {
 	c := onSession(t, rn, "c", 1)
 	cp := newCompound(t, rn, c, 1)
 	protocol.SetFH(cp.r, rn.Mem.Store.Root)
-	s := openedAs(t, "CLAIM_NULL", nfsharness.Member(t, rn, cp.members, codeOpen, cp.r, openArgsOf(0, accessRead, denyNone, 0, "oo", byName("f")), openDue), flagPOSIX)
+	s := openedAny(
+		t,
+		"CLAIM_NULL",
+		nfsharness.Member(
+			t,
+			rn,
+			cp.members,
+			codeOpen,
+			cp.r,
+			openArgsOf(0, accessRead, denyNone, 0, "oo", byName("f")),
+			openDue,
+		),
+		flagPOSIX,
+	)
 	read := append(opHead(codeRead, statusOK), append(words(1), opaque([]byte("data"))...)...)
 	if got := nfsharness.Member(t, rn, cp.members, codeRead, cp.r, readArgsOf(stateid(1, 0), 0, 4), adaptertest.Expect{}); !bytes.Equal(got, read) {
 		t.Errorf("READ under the current stateid after OPEN answered %x, want %x", got, read)
@@ -574,7 +662,7 @@ func TestAnOpenOfAReadOnlyOrDeletePendingFileIsAccess(t *testing.T) {
 	} {
 		got := member(t, rn, c, 1, d, codeOpen, openArgsOf(0, w.access, denyNone, 0, w.name, byName(w.file)), openDue)
 		if w.want == statusOK {
-			openedAs(t, w.name, got, flagPOSIX)
+			openedAny(t, w.name, got, flagPOSIX)
 			continue
 		}
 		refusedAs(t, w.name, got, w.want)
@@ -638,8 +726,36 @@ func TestAnSMBDenyIsShareDeniedAndABreakIsDelay(t *testing.T) {
 		t.Fatalf("the SMB open denying write: %v", err)
 	}
 	c := onSession(t, rn, "c", 1)
-	refusedAs(t, "for write", member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, accessWrite, denyNone, 0, "w", byName("f")), openDue), statusShareDenied)
-	openedAs(t, "for read", member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, accessRead, denyNone, 0, "r", byName("f")), openDue), flagPOSIX)
+	refusedAs(
+		t,
+		"for write",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			rn.Mem.Store.Root,
+			codeOpen,
+			openArgsOf(0, accessWrite, denyNone, 0, "w", byName("f")),
+			openDue,
+		),
+		statusShareDenied,
+	)
+	openedAny(
+		t,
+		"for read",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			rn.Mem.Store.Root,
+			codeOpen,
+			openArgsOf(0, accessRead, denyNone, 0, "r", byName("f")),
+			openDue,
+		),
+		flagPOSIX,
+	)
 	rn.Faults.Fail(vfs.OpOpen, &vfs.Delay{Cause: vfs.DelayRecall})
 	refusedAs(t, "behind a break", member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, accessRead, denyNone, 0, "b", byName("f")), openDue), statusDelay)
 }
@@ -653,8 +769,36 @@ func TestAnOpenUpgradeIsRefusedByTheOwnersOwnDeny(t *testing.T) {
 	f := newFile(t, rn, "f", vfs.CreateArgs{Kind: vfs.CreateRegular, Attrs: vfs.Attrs{}.WithMode(0o666)})
 	put(t, rn, f, 0, []byte("data"))
 	c := onSession(t, rn, "c", 1)
-	s := openedAs(t, "read, deny write", member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, accessRead, denyWrite, 0, "o1", byName("f")), openDue), flagPOSIX)
-	refusedAs(t, "write, deny none", member(t, rn, c, 1, rn.Mem.Store.Root, codeOpen, openArgsOf(0, accessWrite, denyNone, 0, "o1", byName("f")), openDue), statusShareDenied)
+	s := openedAny(
+		t,
+		"read, deny write",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			rn.Mem.Store.Root,
+			codeOpen,
+			openArgsOf(0, accessRead, denyWrite, 0, "o1", byName("f")),
+			openDue,
+		),
+		flagPOSIX,
+	)
+	refusedAs(
+		t,
+		"write, deny none",
+		member(
+			t,
+			rn,
+			c,
+			1,
+			rn.Mem.Store.Root,
+			codeOpen,
+			openArgsOf(0, accessWrite, denyNone, 0, "o1", byName("f")),
+			openDue,
+		),
+		statusShareDenied,
+	)
 	read := append(opHead(codeRead, statusOK), append(words(1), opaque([]byte("data"))...)...)
 	if got := member(t, rn, c, 1, f, codeRead, readArgsOf(s, 0, 4), adaptertest.Expect{}); !bytes.Equal(got, read) {
 		t.Errorf("READ quoting the first open's stateid %x after the refused OPEN answered %x, want %x", s, got, read)
@@ -859,8 +1003,9 @@ func TestTheOwnerTagIsTheLongestOwnerName(t *testing.T) {
 // The captured OPENs decode to the arguments written here by hand from
 // RFC 8881 section 18.16.1, each an UNCHECKED4 create of nfs4-file setting
 // size and mode; its NFSv4.0 result encodes byte for byte, and its NFSv4.1
-// one but for the write delegation this server never answers. The captured
-// creates are served through one Open each: over NFSv4.1 the OPEN creates the
+// one but for the write delegation, which TestDelegationGolden checks. The
+// captured creates are served through one Open each, the NFSv4.1 one stating
+// no want of a delegation: over NFSv4.1 the OPEN creates the
 // file with the mode, answering the directory's change and the mode alone as
 // set; over NFSv4.0, its client ID made the confirmed client's, the file then
 // exists, so the OPEN opens it and its size of zero truncates it (RFC 20
@@ -918,8 +1063,13 @@ func TestOpenCodecReadsCaptures(t *testing.T) {
 	c40, c41 := captures[0], captures[1]
 	before := change(t, rn, root)
 	args := bytes.Clone(golden(t, c41.capture+"-open-call")[c41.at:c41.end])
+	// share_access follows seqid; it asks no delegation, which put would recall.
+	binary.BigEndian.PutUint32(
+		args[wire.XDRUnit:],
+		binary.BigEndian.Uint32(args[wire.XDRUnit:])|wantNone,
+	)
 	got, made := opening(t, rn, onSession(t, rn, "c41", 1), 1, root, args, openDue)
-	createdAs(t, "NFSv4.1", got, before, change(t, rn, root), flagPOSIX, bitMode)
+	createdAny(t, "NFSv4.1", got, before, change(t, rn, root), flagPOSIX, bitMode)
 	if f := file(t, rn, made); f.Mode&0o7777 != 0o644 {
 		t.Errorf("the file made: mode %o, want 644", f.Mode)
 	}
