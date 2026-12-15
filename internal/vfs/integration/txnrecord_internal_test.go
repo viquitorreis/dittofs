@@ -508,8 +508,91 @@ func TestTxnRecordResetAtTheWindowStart(t *testing.T) {
 	commits, _ := rec.window(func() {
 		commitWrite(t, fs, again.ID, again.Version.Counter()+1)
 	})
-	if !slices.Equal(commits, []int{1}) {
-		t.Fatalf("window = %v, want [1]: the window's one commit", commits)
+	if len(commits) != 1 || commits[0].files != 1 {
+		t.Fatalf("window = %v, want one commit of 1 file: the window's one commit", commits)
+	}
+}
+
+// TestTxnRecordWindowTimesEachCommit: each counted commit carries when its
+// transaction began, from the window's start, and neither a transaction before
+// the window nor one that is not counted between them shifts the times. The
+// record's clock steps one second on every read.
+func TestTxnRecordWindowTimesEachCommit(t *testing.T) {
+	db, err := badgerkv.Open(badgerkv.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open the store: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+
+	var ticks time.Duration
+
+	rec := &txnRecord{
+		KV: db,
+		now: func() time.Time {
+			ticks += time.Second
+
+			return time.Unix(0, 0).Add(ticks)
+		},
+	}
+
+	set := func(key []byte) {
+		t.Helper()
+
+		if err := rec.Update(t.Context(), func(tx kv.Txn) error {
+			return tx.Set(key, []byte("v"))
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set(fileKeyOf()) // before the window: neither counted nor timed in it
+
+	commits, took := rec.window(func() {
+		set(fileKeyOf())
+		set(syncMarkKeyOf())
+		set(fileKeyOf())
+	})
+
+	want := []existenceCommit{{files: 1, at: time.Second}, {files: 1, at: 3 * time.Second}}
+	if !slices.Equal(commits, want) || took != 4*time.Second {
+		t.Fatalf("window = %v in %v, want %v in 4s", commits, took, want)
+	}
+}
+
+func TestAppendIntervalError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		commits []existenceCommit
+		want    string
+	}{
+		{"nothing committed", nil, ""},
+		{"one round", []existenceCommit{{files: 64, at: 900 * time.Millisecond}}, ""},
+		{
+			"a round split in two",
+			[]existenceCommit{
+				{files: 13, at: 900 * time.Millisecond},
+				{files: 51, at: 905 * time.Millisecond},
+			},
+			"2 existence commits [13 files at 900ms 51 files at 905ms], " +
+				"want at most one: every watched write was staged before the window, " +
+				"so one group commit takes them all",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := appendIntervalError(tc.commits)
+
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+
+			if got != tc.want {
+				t.Fatalf("appendIntervalError = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

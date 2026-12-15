@@ -4,7 +4,6 @@ package integration
 
 import (
 	"context"
-	"math"
 	"testing"
 	"time"
 
@@ -135,17 +134,22 @@ func benchB5Append(b *testing.B) {
 }
 
 // benchB5AppendInterval appends with no fsync, at the benchmark's existence
-// age: the existence commits are at most one per journal per existence
-// interval. The composition has one journal.
+// age, then counts the existence commits of the bench's files from the end of
+// the writes until every size is committed: at most one per journal, and the
+// composition has one journal.
 //
-// decision: an existence commit is a transaction that wrote a record of one
-// of the bench's files; the node's folds and the marks are other work, which
-// RFC 8 §15.4 does not bound here. The bound is ceil(elapsed/age), looser than
-// §15.4's one commit per interval only when the measured window is longer than
-// one age: a round split in two still fails in a window of at most one age.
-// The engine takes every file of a round into one group commit, so a split is
-// a regression. Each commit's file count is reported, so a split shows as two
-// commits.
+// decision: RFC 8 §5.2 commits every file synced since the last group commit
+// together, and the window opens once every write of the run was staged, so
+// one group commit takes every file still pending, in one transaction since
+// the 64 writers fit one batch of benchMaxFiles. A second commit in the window
+// is a round split in two, which §15.4's one per existence interval forbids.
+// The one legal exception is a group commit taken just before the window whose
+// transaction begins inside it, followed by one more for the files written
+// after its take: then the two begin about one existence age apart, while a
+// split begins milliseconds apart. Each commit's start and the write phase are
+// reported to tell them apart. Forty runs on the team's benchmark host showed
+// one commit of 64 files each, so the exception is left to fail. Revisit if a
+// failure shows two commits about one age apart.
 func benchB5AppendInterval(b *testing.B) {
 	c := composeBench(b, benchWriters, benchExistenceAge, 0)
 	ctx := b.Context()
@@ -154,6 +158,8 @@ func benchB5AppendInterval(b *testing.B) {
 	b.ResetTimer()
 
 	for i := range b.N {
+		started := time.Now()
+
 		for k := range b5Bursts {
 			off := int64(i*b5Bursts+k) * mib
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
@@ -166,29 +172,23 @@ func benchB5AppendInterval(b *testing.B) {
 			}
 		}
 
+		writes := time.Since(started)
+
 		// The creates and the write phase's commits are before the window.
 		commits, took := c.txns.window(func() {
 			c.awaitSizes(b, int64((i+1)*b5Bursts)*mib, 30*time.Second+10*benchExistenceAge)
 		})
 
-		intervals := int(math.Ceil(float64(took) / float64(benchExistenceAge)))
 		b.Logf(
-			"run %d: %d existence transactions, files in each %v, in %d existence intervals",
+			"run %d: existence commits %v in a window of %v, after writes of %v",
 			i+1,
-			len(commits),
 			commits,
-			intervals,
+			took,
+			writes,
 		)
 
-		if len(commits) > intervals {
-			b.Fatalf(
-				"run %d: %d existence transactions, files in each %v, in %d existence intervals, "+
-					"want at most one per journal per interval",
-				i+1,
-				len(commits),
-				commits,
-				intervals,
-			)
+		if err := appendIntervalError(commits); err != nil {
+			b.Fatalf("run %d: %v; window %v, writes %v", i+1, err, took, writes)
 		}
 	}
 

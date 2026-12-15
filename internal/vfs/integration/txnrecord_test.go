@@ -42,10 +42,22 @@ type txnKeys struct {
 type txnRecord struct {
 	kv.KV
 
+	now func() time.Time // nil: time.Now
+
 	mu       sync.Mutex
 	recorded []txnKeys
+	began    []time.Time            // when each recorded transaction began, by index
 	watched  map[entity.FileID]bool // nil: every file record is a size
 	drains   int                    // how many times the record was emptied
+}
+
+// clock is the record's time: now, or the wall clock.
+func (r *txnRecord) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+
+	return time.Now()
 }
 
 // recordTxn notes the keys one attempt of a transaction writes.
@@ -99,6 +111,8 @@ func (r *txnRecord) watch(ids []entity.FileID) {
 }
 
 func (r *txnRecord) Update(ctx context.Context, fn func(kv.Txn) error) error {
+	began := r.clock()
+
 	r.mu.Lock()
 	watched, drains := r.watched, r.drains
 	r.mu.Unlock()
@@ -119,6 +133,7 @@ func (r *txnRecord) Update(ctx context.Context, fn func(kv.Txn) error) error {
 
 	seen.straddled = r.drains != drains
 	r.recorded = append(r.recorded, seen)
+	r.began = append(r.began, began)
 
 	return nil
 }
@@ -126,26 +141,51 @@ func (r *txnRecord) Update(ctx context.Context, fn func(kv.Txn) error) error {
 // takeTxns returns the transactions committed since the last take or
 // takeTxns, in commit order, and resets the record.
 func (r *txnRecord) takeTxns() []txnKeys {
+	recorded, _ := r.takeTimed()
+
+	return recorded
+}
+
+// takeTimed is takeTxns with when each transaction began.
+func (r *txnRecord) takeTimed() ([]txnKeys, []time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	recorded := r.recorded
-	r.recorded = nil
+	recorded, began := r.recorded, r.began
+	r.recorded, r.began = nil, nil
 	r.drains++
 
-	return recorded
+	return recorded, began
+}
+
+// existenceCommit is one existence commit of a window: how many watched files
+// it wrote and when its transaction began, from the window's start.
+type existenceCommit struct {
+	files int
+	at    time.Duration
+}
+
+func (c existenceCommit) String() string {
+	return fmt.Sprintf("%d files at %v", c.files, c.at)
 }
 
 // window runs wait as a measurement window and returns the watched files'
 // existence commits of it, with how long it lasted. The clock starts before the
 // record is emptied, so that length covers every commit counted.
-func (r *txnRecord) window(wait func()) (commits []int, took time.Duration) {
-	start := time.Now()
+func (r *txnRecord) window(wait func()) (commits []existenceCommit, took time.Duration) {
+	start := r.clock()
 
 	r.takeTxns()
 	wait()
 
-	return existenceCommits(r.takeTxns()), time.Since(start)
+	txns, began := r.takeTimed()
+	for i, t := range txns {
+		if counted(t) {
+			commits = append(commits, existenceCommit{files: t.files, at: began[i].Sub(start)})
+		}
+	}
+
+	return commits, r.clock().Sub(start)
 }
 
 // take returns the committed transactions since the last take, those that
@@ -253,10 +293,34 @@ func existenceCommits(txns []txnKeys) []int {
 	var files []int
 
 	for _, t := range txns {
-		if t.size && !t.straddled {
+		if counted(t) {
 			files = append(files, t.files)
 		}
 	}
 
 	return files
+}
+
+// counted is whether t is an existence commit of the watched files that the
+// window counts: one that wrote a watched file's record and was not under way
+// when the record was emptied.
+func counted(t txnKeys) bool {
+	return t.size && !t.straddled
+}
+
+// appendIntervalError checks the existence commits of an append-interval
+// window, which opens once every watched write was staged: RFC 8 §5.2 commits
+// every file synced since the last group commit together, so one group commit
+// takes them all and the window holds at most one.
+func appendIntervalError(commits []existenceCommit) error {
+	if len(commits) > 1 {
+		return fmt.Errorf(
+			"%d existence commits %v, want at most one: every watched write was staged "+
+				"before the window, so one group commit takes them all",
+			len(commits),
+			commits,
+		)
+	}
+
+	return nil
 }
