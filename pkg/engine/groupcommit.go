@@ -45,6 +45,14 @@ type groupCommit struct {
 	wideBackoff time.Duration
 	wideCap     int
 	marks       marks
+	// round is the cut-off of the group commit under way: the files staged at
+	// or before it are taken with it, over as many batches as it needs. Zero
+	// between group commits: a failure that blames no file ends one. took is
+	// the files its batches took: the sweep takes each once, so a file put
+	// back on the due set during the round, as one a batch could not capture,
+	// waits for a later group commit unless it is due by itself.
+	round time.Time
+	took  map[entity.FileID]bool
 
 	wake   chan struct{} // a file became due sooner than the timer, or now
 	stop   chan struct{}
@@ -589,15 +597,19 @@ func (e *Engine) groupSettings() (age time.Duration, maxFiles int) {
 
 // take removes the next batch's files from the due set: those asked for now,
 // then those whose oldest operation was staged existence_age ago, oldest
-// first, at most group_commit.max_files. last is that no other file is due
-// beside them, so the batch ends its group commit. When none is due it
-// answers how long until the first is, or -1 when the set holds none that the
-// clock makes due.
+// first, at most group_commit.max_files. Once one file is due, a group commit
+// starts: every file staged by then and not backed off is taken with it, over
+// as many batches as it needs. last is that no other file is due beside them,
+// so the batch ends its group commit. When none is due it answers how long
+// until the first is, or -1 when the set holds none that the clock makes due.
 //
-// decision: the engine cannot see the journal's timer sync, so a file is due
-// once its oldest uncommitted operation was staged existence_age ago by the
-// clock, which is no later than the sync that made it recoverable plus
-// existence_age. A removal needs no trigger: its first phase commits the
+// decision: the engine cannot see the journal's timer sync, so a group commit
+// starts once a file's oldest uncommitted operation was staged existence_age
+// ago by the clock, which is no later than the sync that made it recoverable
+// plus existence_age, or once a file is asked for now. Every file synced since
+// the last group commit is committed in it (RFC 8 §5.2), so a file staged
+// after the first commits with it, earlier than its own existence_age, which
+// is a ceiling. A removal needs no trigger: its first phase commits the
 // file's pending existence itself. Revisit if the journal reports its timer
 // syncs.
 func (g *groupCommit) take() (batch []taken, last bool, wait time.Duration) {
@@ -620,7 +632,8 @@ func (g *groupCommit) take() (batch []taken, last bool, wait time.Duration) {
 		oldest time.Time
 		alone  bool
 	}
-	var ready []cand
+
+	var ready, rest []cand
 	wait = -1
 	for f, d := range g.due {
 		at := d.oldest.Add(age)
@@ -628,13 +641,31 @@ func (g *groupCommit) take() (batch []taken, last bool, wait time.Duration) {
 			at = now
 		}
 		at = later(at, d.notBefore)
+
+		c := cand{f, d.now, d.oldest, g.failing[f] != nil && g.failing[f].alone}
 		if (d.now || age >= 0) && !at.After(now) {
-			ready = append(ready, cand{f, d.now, d.oldest, g.failing[f] != nil && g.failing[f].alone})
+			ready = append(ready, c)
 			continue
+		}
+
+		if !d.notBefore.After(now) {
+			rest = append(rest, c)
 		}
 		if d.now || age >= 0 {
 			if w := at.Sub(now); wait < 0 || w < wait {
 				wait = w
+			}
+		}
+	}
+
+	if len(ready) > 0 || !g.round.IsZero() {
+		if g.round.IsZero() {
+			g.round, g.took = now, map[entity.FileID]bool{}
+		}
+
+		for _, c := range rest {
+			if !c.oldest.After(g.round) && !g.took[c.f] {
+				ready = append(ready, c)
 			}
 		}
 	}
@@ -662,9 +693,14 @@ func (g *groupCommit) take() (batch []taken, last bool, wait time.Duration) {
 	for _, c := range ready[:min(len(ready), maxFiles)] {
 		batch = append(batch, taken{c.f, g.due[c.f].b})
 		delete(g.due, c.f)
+		g.took[c.f] = true
 	}
 	if len(batch) > 0 {
 		g.inFlight = true
+	}
+
+	if len(batch) == len(ready) {
+		g.round, g.took = time.Time{}, nil
 	}
 	return batch, len(batch) == len(ready), wait
 }
@@ -685,8 +721,9 @@ type taken struct {
 // commit runs one batch: it captures each file, syncs the files in the
 // journal, commits their existence, then settles each file's entry. A file
 // whose operations start with one no batch captures, a removal's, goes back
-// on the due set, due again one existence_age later. The last batch of a
-// group commit also records the journal's sync marks.
+// on the due set, due again with a later group commit, at most one
+// existence_age later. The last batch of a group commit also records the
+// journal's sync marks.
 func (g *groupCommit) commit(ctx context.Context, files []taken, last bool) {
 	var batch []captured
 	for _, t := range files {
@@ -750,8 +787,8 @@ func (g *groupCommit) commit(ctx context.Context, files []taken, last bool) {
 	g.mu.Lock()
 	g.inFlight = false
 	// Every batch that took a file changed the due set, so its waiters look
-	// again. A taken file no batch can capture went back as due one
-	// existence_age later, and commitThrough waits on the guard of a removal
+	// again. A taken file no batch can capture went back as due with a later
+	// group commit, and commitThrough waits on the guard of a removal
 	// holding a file rather than make it due now again, so no waiter is
 	// woken in a loop.
 	g.broadcastLocked()
@@ -781,6 +818,10 @@ func (g *groupCommit) widen(err error, files int, timedOut bool) time.Time {
 		})
 	}
 	g.wideBackoff = nextBackoff(g.wideBackoff)
+	// The group commit ends with its failed batch: the files it has not taken
+	// yet go with a later one instead of following that batch to the failed
+	// store (RFC 8 §5.2).
+	g.round, g.took = time.Time{}, nil
 	if timedOut {
 		// A store slower than the bound for this batch may still commit a
 		// smaller one: halve it, so a healthy slow store makes progress
@@ -899,7 +940,7 @@ func (e *Engine) failAnswer(b *binding, f entity.FileID) error {
 // the same way: committing the writes it took meanwhile would raise applied
 // above the backlog the retry has still to apply, and the store skips a
 // version at or below applied as already committed. The file is asked again
-// one existence_age later, until the retry applies it. Overturned by a retry
+// with a later group commit, until the retry applies it. Overturned by a retry
 // that applies the backlog and the writes together.
 func (e *Engine) capture(b *binding, f entity.FileID) (c captured, ok, held bool) {
 	if e.unapplied.has(unappliedKey{share: b.share.ID, file: f}) {
