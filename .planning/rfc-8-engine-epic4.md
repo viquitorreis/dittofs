@@ -279,12 +279,15 @@ Only what the RFC leaves to the code. Ids are stable; a missing number became a 
 - **D4, when a file is due** (RFC 8 §5.1's bounded age). The engine cannot see the journal's
   timer sync, so a file is due once its oldest uncommitted operation was staged
   `existence_age` ago by the clock, or at once when a stability point, recovery or a clone
-  asks. One timer per journal fires at the earliest due time. A `decision:` marker at the
-  due rule.
+  asks, or a failed file's retry comes. The first due file starts a group commit (RFC 8
+  §5.2): every file staged by then and not backed off goes in it, earlier than its own age,
+  which is a ceiling. One timer per journal fires at the earliest due time. A `decision:`
+  marker at the due rule.
 - **D5, the batch.** One batch in flight per journal, on an engine goroutine started with
-  the journal's first binding and joined by `closeGroupCommits`; at most `G` due files in due
-  order. The capture, under each entry's lock, marks the file in-batch and claims its
-  operations in place, as a count, so they stay in the entry. Then one sync per share among
+  the journal's first binding and joined by `closeGroupCommits`; at most `G` files of the
+  group commit in due order, over as many batches as it needs. The capture, under each
+  entry's lock, marks the file in-batch and claims its operations in place, as a count, so
+  they stay in the entry. Then one sync per share among
   the files, through D9; then, under each entry's lock again, `PendingExistence` built from
   the claimed operations with D6's times, so a loss the drain marked after the capture is
   left out; then one `Existence.Commit`, which splits by `K` itself. Each commit runs under
@@ -294,11 +297,11 @@ Only what the RFC leaves to the code. Ids are stable; a missing number became a 
   engine as a whole-call error, so the split isolates them. On return the committed
   operations leave their entries, the mark is cleared and waiters are woken on every file
   the batch took from the due set, captured or not. The capture stops where RFC 8 §5.2's first
-  rule stops it; a file whose entry starts with that removal goes back on the due set one
-  `existence_age` later. `waitBatch(fe)` waits the mark out, for epic 5's phase 1 and
-  epic 8's clone. A `ponytail:` marker: one batch per journal caps existence throughput at
-  one transaction chain per journal; pipeline batches when B5 shows stability points
-  queueing behind one.
+  rule stops it; a file whose entry starts with that removal goes back on the due set, due
+  with a later group commit, at most one `existence_age` later. `waitBatch(fe)` waits the
+  mark out, for epic 5's phase 1 and epic 8's clone. A `ponytail:` marker: one batch per
+  journal caps existence throughput at one transaction chain per journal; pipeline batches
+  when B5 shows stability points queueing behind one.
 - **D6, the store's operation fields.** `kvstore.PendingOp` gains `Mtime` and `Ctime` in
   place of `Time`; `Existence.Commit` sets `Mtime` from the newest operation with a non-zero
   one and `Ctime` from the newest operation, and the batch fills them from each claimed
