@@ -1459,3 +1459,312 @@ func TestAClockPastTheAgeWhileTheTimerIsArmedCommits(t *testing.T) {
 	// The clock never moves again, so the bound is the assertion.
 	eventually(t, "the write is committed without another advance", func() bool { return !u.e.HasEntry(f) })
 }
+
+// idle waits for the share's loops to park with nothing due at the clock's
+// time, on the loops' parks, never on real time. The tests call it before
+// each Advance: the loop arms its timer from the clock it finds then, so an
+// Advance before it parks leaves the timer late by that step.
+func (u *unit) idle(t *testing.T) {
+	t.Helper()
+
+	if err := u.e.Idle(t.Context(), u.share.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// commitsAre fails the test unless log holds exactly want's existence
+// commits, in order, each with its files in order.
+func commitsAre(t *testing.T, log *callLog, want ...[]entity.FileID) {
+	t.Helper()
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	if !slices.EqualFunc(log.commits, want, slices.Equal[[]entity.FileID]) {
+		t.Errorf("existence commits %v, want %v", log.commits, want)
+	}
+}
+
+// The files synced since the last group commit commit together when the
+// oldest comes due, not each at its own existence_age (RFC 8 §5.2).
+func TestARoundCommitsInOneGroupCommit(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 64)
+	a, b := u.create(t, "a"), u.create(t, "b")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(989 * time.Millisecond)
+	u.idle(t)
+	commitsAre(t, log)
+
+	u.idle(t)
+	u.clock.Advance(time.Millisecond) // a's existence_age
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a, b})
+}
+
+// A round larger than group_commit.max_files commits over several batches,
+// every file of it in this group commit, and only its last batch carries the
+// journal's marks.
+func TestARoundLargerThanABatchIsOneGroupCommit(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 2)
+	a, b, c := u.create(t, "a"), u.create(t, "b"), u.create(t, "c")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, c, 0, []byte("c"))
+	u.idle(t)
+	u.clock.Advance(980 * time.Millisecond) // a's existence_age
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a, b}, []entity.FileID{c})
+
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	if len(log.marks) != 2 || log.marks[0] != nil || log.marks[1] == nil {
+		t.Errorf("marks %v, want none on the first batch, the journal's on the second", log.marks)
+	}
+}
+
+// A file staged after a round ended, at the same clock reading, is not swept
+// into it: it waits for the next round.
+func TestAFileStagedAfterTheRoundWaitsItsAge(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 64)
+	a, b, c := u.create(t, "a"), u.create(t, "b"), u.create(t, "c")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(time.Second)
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a})
+
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, c, 0, []byte("c"))
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a})
+
+	u.idle(t)
+	u.clock.Advance(990 * time.Millisecond) // b's existence_age
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a}, []entity.FileID{b, c})
+}
+
+// A file backed off after failing alone is not swept into another file's
+// round before its backoff ends.
+func TestARoundLeavesABackedOffFileWaiting(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 64)
+	_, dir := u.fs.Create(t, u.fs.Admin, u.fs.Root, "d", metadata.Dir(0o755))
+	d := dir.ID
+	u.write(t, d, 0, []byte("not content"))
+	u.idle(t)
+	u.clock.Advance(time.Second)
+	u.idle(t)
+
+	if !u.e.Failing(u.rec, d) {
+		t.Fatal("the directory's existence commit did not fail")
+	}
+
+	log.mu.Lock()
+	before := len(log.commits)
+	log.mu.Unlock()
+
+	y, z := u.create(t, "y"), u.create(t, "z")
+	u.write(t, y, 0, []byte("y"))
+	u.write(t, z, 0, []byte("z"))
+
+	if err := u.e.CommitExistence(t.Context(), u.share.ID, z); err != nil {
+		t.Fatal(err)
+	}
+
+	u.idle(t)
+	log.mu.Lock()
+	defer log.mu.Unlock()
+
+	got, want := log.commits[before:], [][]entity.FileID{{z, y}}
+	if !slices.EqualFunc(got, want, slices.Equal[[]entity.FileID]) {
+		t.Errorf("existence commits %v during the backoff, want %v", got, want)
+	}
+}
+
+// A stability point's file starts a round: the files synced before it commit
+// with it, not at their own existence_age.
+func TestAStabilityPointTakesThePendingRound(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 64)
+	a, b := u.create(t, "a"), u.create(t, "b")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, b, 0, []byte("b"))
+
+	if err := u.e.CommitExistence(t.Context(), u.share.ID, a); err != nil {
+		t.Fatal(err)
+	}
+
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a, b})
+}
+
+// A file asked for now goes in its round's first batch, ahead of older files
+// the round sweeps.
+func TestAnAskedFileIsInTheRoundsFirstBatch(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 2)
+	a, b, c := u.create(t, "a"), u.create(t, "b"), u.create(t, "c")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, c, 0, []byte("c"))
+	u.idle(t)
+	u.clock.Advance(970 * time.Millisecond)
+
+	if err := u.e.CommitExistence(t.Context(), u.share.ID, c); err != nil {
+		t.Fatal(err)
+	}
+
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{c, a}, []entity.FileID{b})
+}
+
+// A file staged between a round's batches, after its cut-off, is left to the
+// next round.
+func TestARoundLeavesAFileStagedAfterTheCutOff(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 1)
+	a, b, c := u.create(t, "a"), u.create(t, "b"), u.create(t, "c")
+
+	// The loop's pass after the first batch waits before its take.
+	var (
+		hold atomic.Bool
+		once sync.Once
+	)
+
+	held, release := make(chan struct{}), make(chan struct{})
+
+	u.e.OnTake(func() { hold.Store(true) })
+	u.e.OnLoop(func() {
+		if hold.Load() {
+			once.Do(func() { close(held); <-release })
+		}
+	})
+
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(990 * time.Millisecond) // a's existence_age, the round's cut-off
+
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("after 5 s the loop never passed again after the first batch")
+	}
+
+	// The loop is held before its take, so it cannot park: no idle here.
+	u.clock.Advance(5 * time.Millisecond) // short of b's existence_age
+	u.write(t, c, 0, []byte("c"))
+	close(release)
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a}, []entity.FileID{b})
+}
+
+// A failure that blames no file ends the group commit: the files it has not
+// taken yet do not go to the failed store one batch after another, and the
+// next group commit, after the shared backoff, takes the whole round again
+// (RFC 8 §5.2).
+func TestAFailureThatBlamesNoFileEndsTheRound(t *testing.T) {
+	log, on := &callLog{}, new(atomic.Bool)
+	u := newUnitWith(t, unitConfig{deps: []func(*engine.Deps){
+		onCommit(closedWhile(on)), onCommit(logCommits(log)),
+	}})
+	settings := enginetest.Settings
+	settings.ExistenceAge = time.Second
+	settings.GroupCommitMaxFiles = 1
+
+	if err := u.e.Apply(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	f := []entity.FileID{u.create(t, "a"), u.create(t, "b"), u.create(t, "c"), u.create(t, "d")}
+	for i, id := range f {
+		if i > 0 {
+			u.idle(t)
+			u.clock.Advance(10 * time.Millisecond)
+		}
+
+		u.write(t, id, 0, []byte("x"))
+	}
+
+	on.Store(true)
+	u.idle(t)
+	u.clock.Advance(970 * time.Millisecond) // the first file's existence_age
+	u.idle(t)
+	commitsAre(t, log, f[:1])
+
+	on.Store(false)
+	u.idle(t)
+	u.clock.Advance(100 * time.Millisecond) // the shared backoff, backoffMin
+	u.idle(t)
+	commitsAre(t, log, f[:1], f[:1], f[1:2], f[2:3], f[3:])
+}
+
+// A file a round took is swept again by a later round: what a round took is
+// forgotten when it ends.
+func TestALaterRoundSweepsAFileAnEarlierRoundTook(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 64)
+	a, b := u.create(t, "a"), u.create(t, "b")
+	u.write(t, a, 0, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(time.Second) // a's existence_age
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a})
+
+	u.write(t, b, 0, []byte("b"))
+	u.idle(t)
+	u.clock.Advance(10 * time.Millisecond)
+	u.write(t, a, 1, []byte("a"))
+	u.idle(t)
+	u.clock.Advance(990 * time.Millisecond) // b's existence_age
+	u.idle(t)
+	commitsAre(t, log, []entity.FileID{a}, []entity.FileID{b, a})
+}
+
+// A round takes each of its files once: a file its batch could not capture
+// goes back on the due set at the round's own clock reading, and waits for a
+// later group commit rather than being swept into this one again.
+func TestARoundTakesAHeldFileOnce(t *testing.T) {
+	u, log := newLoggedUnit(t, time.Second, 1)
+	a, b := u.create(t, "a"), u.create(t, "b")
+	u.write(t, a, 0, []byte("a"))
+	u.write(t, b, 0, []byte("b"))
+	u.e.HoldGuard(a)
+	u.e.HoldGuard(b)
+
+	// A loop that keeps taking never parks: the bound ends the wait.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var takes atomic.Int64
+
+	u.e.OnTake(func() {
+		if takes.Add(1) > 100 {
+			cancel()
+		}
+	})
+
+	u.idle(t)
+	u.clock.Advance(time.Second) // a's and b's existence_age; the clock stops here
+	_ = u.e.Idle(ctx, u.share.ID)
+
+	if n := takes.Load(); n != 2 {
+		t.Errorf("the group commit took %d batches, want 2: a and b, once each", n)
+	}
+
+	commitsAre(t, log)
+}
