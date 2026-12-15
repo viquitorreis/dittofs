@@ -1082,8 +1082,15 @@ func TestSelfFenceOnAStoreRefusingWritesBesideAnUndecodableRecord(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	// x's writes fail; a's commit fails reading its hole record first.
-	u.fault(t, sim.Rule{Op: kvtest.OpSet, Key: fileRecord(u.share.ID, x) + "*", Action: sim.FaultAction{Err: syscall.ENOSPC}})
+	// x's writes fail; a's commit fails reading its hole record first. b's
+	// writes fail too: a retry of a or x starts a group commit that takes b,
+	// staged before it, and a commit of b would end the store's failure.
+	refuse := sim.FaultAction{Err: syscall.ENOSPC}
+	u.fault(
+		t,
+		sim.Rule{Op: kvtest.OpSet, Key: fileRecord(u.share.ID, x) + "*", Action: refuse},
+		sim.Rule{Op: kvtest.OpSet, Key: fileRecord(u.share.ID, b) + "*", Action: refuse},
+	)
 	u.commitInBackground(t, a)
 	u.commitInBackground(t, x)
 	eventually(t, "existence_commit_failing names both files", func() bool { return u.e.Failing(u.rec, a) && u.e.Failing(u.rec, x) })
