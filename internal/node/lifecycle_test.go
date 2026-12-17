@@ -816,8 +816,22 @@ func TestStartRunsTheOperationRunner(t *testing.T) {
 	id := deleteUser(t, h)
 	turns := make(chan struct{}, 1)
 	h.Node().OnRunnerTurn(func(context.Context) { turns <- struct{}{} })
+	// Reconcile's loop reports nothing before its first wait, so a clock
+	// that moves 61 s before that wait is set leaves the loop's last report
+	// at Start and the node stalled, with no later move to wake it.
+	reconciling := make(chan struct{})
+
+	h.Node().OnReconcileWait(sync.OnceFunc(func() {
+		close(reconciling)
+	}))
 	if err := h.Node().Start(t.Context()); err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+
+	select {
+	case <-reconciling:
+	case <-time.After(10 * time.Second):
+		t.Fatal("reconcile's loop set no wait within 10 s of Start")
 	}
 	// parked waits for the runner to end a turn and set its wait on the
 	// clock, so the clock never moves before the runner waits on it.
