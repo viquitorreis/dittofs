@@ -51,11 +51,15 @@ const benchB5AppendAge = time.Hour
 // commits that follow are checked in benchB5AppendInterval, at the
 // benchmark's own age. Revisit if the engine reports why it committed a file.
 func benchB5Append(b *testing.B) {
-	c := composeBench(b, benchWriters, benchB5AppendAge, 0)
+	c := composeBenchOn(b, benchWriters, benchB5AppendAge, 0, benchSettledSettings, nil)
 	ctx := b.Context()
 	data := make([]byte, mib)
 
 	c.fill(b, mib)
+	// Best effort: a timed append that takes a spare, at a stream's first write
+	// or at a roll, can set the pool to work again, and that work is part of
+	// what the run measures.
+	c.settlePool(b)
 
 	var fsyncs []time.Duration
 
@@ -161,9 +165,14 @@ func benchB5AppendInterval(b *testing.B) {
 		b.Fatalf("%d writers do not fit one batch of %d files: a whole round would be several commits", benchWriters, benchMaxFiles)
 	}
 
-	c := composeBench(b, benchWriters, benchExistenceAge, 0)
+	c := composeBenchOn(b, benchWriters, benchExistenceAge, 0, benchSettledSettings, nil)
 	ctx := b.Context()
 	data := make([]byte, mib)
+
+	// Best effort: a timed append that takes a spare, at a stream's first write
+	// or at a roll, can set the pool to work again, and that work is part of
+	// what the run measures.
+	c.settlePool(b)
 
 	b.ResetTimer()
 
@@ -227,7 +236,7 @@ func benchB5AppendInterval(b *testing.B) {
 // no conflicting writer no batch splits (burstTxnError). The count per burst
 // is reported.
 func benchB5Overwrite(b *testing.B) {
-	c := composeBench(b, benchWriters, benchExistenceAge, 0)
+	c := composeBenchOn(b, benchWriters, benchExistenceAge, 0, benchSettledSettings, nil)
 	ctx := b.Context()
 	data := make([]byte, mib)
 
@@ -243,6 +252,7 @@ func benchB5Overwrite(b *testing.B) {
 	}
 
 	c.awaitSizes(b, b5Bursts*mib, 30*time.Second+10*benchExistenceAge)
+	c.settlePool(b)
 
 	var fsyncs []time.Duration
 

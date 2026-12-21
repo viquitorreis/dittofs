@@ -53,7 +53,8 @@ const nodeStopBound = time.Minute
 
 // nodeSparesBackstop bounds the wait for the journal's first spares: about
 // 25 spares of the format's segment size a minute on an idle box, and 76 of
-// 80 in 10 minutes on a loaded one.
+// 80 in 10 minutes on a loaded one. It bounds the wait for the pool to go
+// idle too, whose conditioning writes each spare it upgrades once more.
 const nodeSparesBackstop = 30 * time.Minute
 
 // nodeSparesPoll is the pause between two looks at the journal's spares.
@@ -115,6 +116,8 @@ type nodeComposition struct {
 	// jstorage is p.storage's option over the journal's directory, or none.
 	jstorage []journal.Option
 	clients  []vfs.Call
+	// spares is the spare pool's wait of the journal the last start opened.
+	spares journaltest.SparesWait
 
 	p      nodeParams
 	logger *slog.Logger
@@ -285,6 +288,7 @@ func (c *nodeComposition) start(tb testing.TB) {
 	}
 
 	jopts = append(jopts, c.jstorage...)
+	jopts = append(jopts, journaltest.WithSparesReady(&c.spares))
 	open, deps, err := content.Compose(content.Params{
 		Node:    nodeID,
 		Devices: []string{c.journal},
@@ -403,6 +407,20 @@ func (c *nodeComposition) awaitSpares(ctx context.Context, want int) error {
 		case <-time.After(nodeSparesPoll):
 		}
 	}
+}
+
+// awaitPoolIdle returns once the journal's spare pool writes nothing in the
+// background: no spare being made, refilled, recycled or conditioned. Spares
+// past the stock filled at open are made allocated and conditioned after it,
+// so a pool holding its target can still be writing for minutes. A
+// conditioner paused by fast takes resumes on its own timer, so the wait ends
+// without a take; a pool that never settles fails it at nodeSparesBackstop.
+func (c *nodeComposition) awaitPoolIdle(ctx context.Context) error {
+	if c.spares == nil {
+		return errors.New("the journal handed out no spare pool wait")
+	}
+
+	return awaitPoolIdle(ctx, c.spares.WaitIdle, nodeSparesBackstop)
 }
 
 // clientUID is the first client's uid; each further client takes the next.

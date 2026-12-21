@@ -431,10 +431,11 @@ func (s *storm) touched(from, to time.Time) int {
 }
 
 func benchB7(b *testing.B) {
-	c := composeBench(b, b7Files, b7ExistenceAge, b7HeapSlack)
+	c := composeBenchOn(b, b7Files, b7ExistenceAge, b7HeapSlack, benchSettledSettings, nil)
 	ctx := b.Context()
 	data := make([]byte, mib)
 	c.fill(b, b5Bursts*mib)
+	c.settlePool(b)
 
 	var fsyncs []time.Duration
 

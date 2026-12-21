@@ -15,6 +15,7 @@ import (
 	filesystem "github.com/cubbit/dittofs/internal/vfs"
 	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/journal"
+	"github.com/cubbit/dittofs/pkg/journal/journaltest"
 	"github.com/cubbit/dittofs/pkg/journal/journaltest/benchdir"
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
@@ -56,7 +57,10 @@ type bench struct {
 	files  []entity.Handle
 	ids    []entity.FileID // each file's ID, in the order of files
 	counts *kv.Counting
-	txns   *txnRecord // the committed transactions, classified by the keys they wrote
+	txns   *txnRecord    // the committed transactions, classified by the keys they wrote
+	// poolIdle waits for the journal's spare pool to write nothing in the
+	// background (nodeComposition.awaitPoolIdle).
+	poolIdle func(context.Context) error
 }
 
 // composeBench builds the benchmark composition, with existence age age, and
@@ -104,12 +108,13 @@ func composeBenchOn(
 	store := nc.store
 
 	c := &bench{
-		fs:     nc.fs,
-		e:      nc.e,
-		store:  store,
-		share:  nc.share,
-		counts: store.Counts,
-		txns:   rec,
+		fs:       nc.fs,
+		e:        nc.e,
+		store:    store,
+		share:    nc.share,
+		counts:   store.Counts,
+		txns:     rec,
+		poolIdle: nc.awaitPoolIdle,
 	}
 	c.signIn(b)
 
@@ -281,6 +286,16 @@ const benchSpares = benchWriters + 16
 // benchJournalSettings are the journal's defaults but for the spare target.
 var benchJournalSettings = journal.Settings{SpareTarget: benchSpares}
 
+// benchSettledSettings are benchJournalSettings with idle sealing off, for a
+// run that settles the pool before its timer: a segment idle-seals only past
+// IdleSealBytes, which none passes at the segment cap. A settle longer than the
+// idle seal age could otherwise seal the prefilled segments, and the first
+// timed writes would roll them.
+var benchSettledSettings = journal.Settings{
+	SpareTarget:   benchSpares,
+	IdleSealBytes: journaltest.SegmentCap,
+}
+
 // benchAppenderSettings are benchJournalSettings for a run that makes one
 // more write in flight beside the benchWriters of a burst, over one stream, so
 // that the appender's file shares the writers' stream wherever the journal
@@ -441,4 +456,27 @@ func togetherWithin(
 	}
 
 	return nil
+}
+
+// settlePool waits, before a benchmark's timer starts, until the journal's
+// spare pool writes nothing in the background, so the timer does not start
+// while the pool is still making and conditioning the spares the composition
+// asked for. It does not keep the pool idle after that: a timed write that
+// takes a spare can set it to work again. It logs how long the wait took, and
+// fails the benchmark when the pool did not settle in time.
+//
+// decision: composeBench does not settle the pool itself: a benchmark calls
+// settlePool after its last untimed write, which can take spares and set the
+// pool to work again. B9 does not call it: its runs keep the setup they were
+// compared on, and moving it to a settled pool is a change of its own.
+func (c *bench) settlePool(b *testing.B) {
+	b.Helper()
+
+	start := time.Now()
+
+	if err := c.poolIdle(b.Context()); err != nil {
+		b.Fatalf("bench: spare pool: %v", err)
+	}
+
+	b.Logf("bench: spare pool idle after %v", time.Since(start))
 }
