@@ -78,6 +78,12 @@ type nodeParams struct {
 	limit int64
 	// wrap wraps the store's KV; nil leaves Badger's.
 	wrap func(kv.KV) kv.KV
+	// deps changes the engine's dependencies, as content.Compose built them,
+	// before the engine is built over them; nil leaves them.
+	deps func(*engine.Deps)
+	// content wraps the engine as the filesystem calls it; nil leaves the
+	// engine.
+	content func(filesystem.Content) filesystem.Content
 	// storage, called once with the journal's directory, gives the option
 	// that sets the journal's storage over it, at its init and at every open;
 	// nil leaves the operating system's. The one option is reused at every
@@ -301,6 +307,9 @@ func (c *nodeComposition) start(tb testing.TB) {
 		tb.Fatalf("compose: %v", err)
 	}
 	c.opens = open
+	if c.p.deps != nil {
+		c.p.deps(&deps)
+	}
 	if c.e, err = engine.New(deps); err != nil {
 		tb.Fatalf("compose: engine: %v", err)
 	}
@@ -312,8 +321,16 @@ func (c *nodeComposition) start(tb testing.TB) {
 		tb.Fatalf("compose: engine settings: %v", err)
 	}
 	ids := identitymem.New(tb, meta)
-	if c.fs, err = filesystem.New(filesystem.Deps{Meta: meta, Open: open, Engine: c.e, Metrics: prometheus.NewRegistry(),
-		Logger: c.logger, Clock: clock, Identity: ids, Auth: ids, Names: ids}); err != nil {
+
+	var engineContent filesystem.Content = c.e
+	if c.p.content != nil {
+		engineContent = c.p.content(c.e)
+	}
+
+	if c.fs, err = filesystem.New(filesystem.Deps{
+		Meta: meta, Open: open, Engine: engineContent, Metrics: prometheus.NewRegistry(),
+		Logger: c.logger, Clock: clock, Identity: ids, Auth: ids, Names: ids,
+	}); err != nil {
 		tb.Fatalf("compose: filesystem: %v", err)
 	}
 

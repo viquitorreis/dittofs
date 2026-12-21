@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"io/fs"
 	"log/slog"
 	"slices"
@@ -1900,6 +1901,15 @@ func (d *Durability) Sync(ctx context.Context, ids ...core.FileID) ([]core.SyncM
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	var labT0, labTA, labTB, labLoops, labNT int64
+	labStream, labSeg, labEnd := int64(-1), int64(0), int64(0)
+	if labsync.On.Load() {
+		labT0 = labsync.Now()
+		ctx = labsync.WithCounter(ctx, &labLoops)
+		defer func() {
+			labsync.Add("call", "", labT0, labTA, labTB, labsync.Now(), labStream, labSeg, labEnd, labNT, labLoops, int64(len(ids)))
+		}()
+	}
 	select {
 	case <-d.done:
 		return nil, core.ErrClosed
@@ -1968,8 +1978,22 @@ func (d *Durability) Sync(ctx context.Context, ids ...core.FileID) ([]core.SyncM
 			}
 		}
 	}
+	if labT0 != 0 {
+		for _, w := range ws {
+			for _, t := range w.targets {
+				labNT++
+				if e := t.loc.Off + t.loc.Len; labStream < 0 || int64(t.loc.Segment) > labSeg || (int64(t.loc.Segment) == labSeg && e > labEnd) {
+					labStream, labSeg, labEnd = int64(w.st.no), int64(t.loc.Segment), e
+				}
+			}
+		}
+		labTA = labsync.Now()
+	}
 	if err := d.await(ctx, ws, ids, true); err != nil {
 		return nil, err
+	}
+	if labT0 != 0 {
+		labTB = labsync.Now()
 	}
 	marks := d.marksOf(ws)
 	d.RaiseMarks(marks)
@@ -2381,6 +2405,7 @@ func (d *Durability) await(ctx context.Context, ws []work, ids []core.FileID, fa
 		if d.beforeWait != nil {
 			d.beforeWait(ws)
 		}
+		labsync.Count(ctx)
 		select {
 		case <-ctx.Done():
 			return early(ctx.Err())

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"iter"
 	"math"
 	"sync"
@@ -244,7 +245,14 @@ func (s *Store) durable(ts uint64) error {
 	if s.sync == nil || ts <= s.sync.synced.Load() {
 		return nil
 	}
-	return s.sync.wait()
+	t0 := labsync.Now()
+	k := "kvdur-view"
+	if ts == math.MaxUint64 {
+		k = "kvdur-update"
+	}
+	err := s.sync.wait()
+	labsync.Add(k, "", t0, labsync.Now())
+	return err
 }
 
 func (s *Store) Update(ctx context.Context, fn func(kv.Txn) error) error {

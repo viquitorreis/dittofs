@@ -3,6 +3,9 @@ package platform
 import (
 	"errors"
 	"io/fs"
+	"path/filepath"
+
+	"github.com/cubbit/dittofs/internal/labsync"
 
 	"golang.org/x/sys/unix"
 )
@@ -18,6 +21,10 @@ const dirFlags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC
 // the file's own reference, so a concurrent Close cannot release it during
 // the call, and a closed file fails before any system call.
 func (f *file) Sync() error {
+	if labsync.On.Load() {
+		t0 := labsync.Now()
+		defer func() { labsync.Add("fds", filepath.Base(f.f.Name()), t0, labsync.Now()) }()
+	}
 	rc, err := f.f.SyscallConn()
 	if err != nil {
 		return &fs.PathError{
@@ -61,6 +68,10 @@ func (f *file) Sync() error {
 // that happened as itself, and both through errors.Join when the fsync and
 // the close both failed.
 func (o *OS) SyncDir() error {
+	if labsync.On.Load() {
+		t0 := labsync.Now()
+		defer func() { labsync.Add("fsdir", filepath.Base(o.dir), t0, labsync.Now()) }()
+	}
 	// An open interrupted by a signal is made again, as os.OpenFile does:
 	// repeating an open hides no failed sync.
 	fd, err := o.calls.open(o.dir, dirFlags, 0)

@@ -57,10 +57,11 @@ type bench struct {
 	files  []entity.Handle
 	ids    []entity.FileID // each file's ID, in the order of files
 	counts *kv.Counting
-	txns   *txnRecord    // the committed transactions, classified by the keys they wrote
+	txns   *txnRecord // the committed transactions, classified by the keys they wrote
 	// poolIdle waits for the journal's spare pool to write nothing in the
 	// background (nodeComposition.awaitPoolIdle).
 	poolIdle func(context.Context) error
+	steps    *stepRecorder // the time of each step of a call, while a window is open
 }
 
 // composeBench builds the benchmark composition, with existence age age, and
@@ -92,6 +93,7 @@ func composeBenchOn(
 	base := benchBase(b)
 	ctx := b.Context()
 	rec := &txnRecord{}
+	steps := newStepRecorder(time.Now)
 	nc := composeNode(b, base, nodeParams{
 		journal: settings,
 		engine: func(s *engine.Settings) {
@@ -101,8 +103,15 @@ func composeBenchOn(
 		limit:   benchShareLimit,
 		storage: storage,
 		wrap: func(db kv.KV) kv.KV {
-			rec.KV = db
+			rec.KV = timedKV{KV: db, steps: steps}
 			return rec
+		},
+		deps: func(d *engine.Deps) {
+			d.Tracer = timedTracer(steps, d.Tracer)
+			d.Existence = timedExistence{Existence: d.Existence, steps: steps}
+		},
+		content: func(e filesystem.Content) filesystem.Content {
+			return timedContent{Content: e, steps: steps}
 		},
 	})
 	store := nc.store
@@ -115,6 +124,7 @@ func composeBenchOn(
 		counts:   store.Counts,
 		txns:     rec,
 		poolIdle: nc.awaitPoolIdle,
+		steps:    steps,
 	}
 	c.signIn(b)
 
@@ -341,24 +351,6 @@ func printBox(b *testing.B, dir string) {
 
 		box.Print(os.Stdout)
 	})
-}
-
-// percentile is the p-th percentile of took, nearest rank; zero when empty.
-func percentile(took []time.Duration, p int) time.Duration {
-	if len(took) == 0 {
-		return 0
-	}
-
-	s := slices.Clone(took)
-	slices.Sort(s)
-	rank := (p*len(s) + 99) / 100
-
-	return s[max(rank, 1)-1]
-}
-
-// microseconds is d in microseconds, as a metric value.
-func microseconds(d time.Duration) float64 {
-	return float64(d) / float64(time.Microsecond)
 }
 
 // benchBurstDeadline bounds one burst, and every other wait of a benchmark

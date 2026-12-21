@@ -9,6 +9,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/cubbit/dittofs/internal/labsync"
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
@@ -38,6 +39,17 @@ func (e *Engine) Commit(ctx context.Context, s entity.ShareID, f entity.FileID, 
 		return vfserr.Verifier{}, 0, err
 	}
 	e.stabilityPoints.Add(1)
+	var lt [6]int64
+	lab := labsync.On.Load()
+	if lab {
+		lt[0] = labsync.Now()
+	}
+	labOver := int64(0)
+	defer func() {
+		if lab {
+			labsync.Add("ecommit", "", lt[0], lt[1], lt[2], lt[3], lt[4], labsync.Now(), labOver)
+		}
+	}()
 	// decision: the journal's Sync returns no version, so the version a sync
 	// covers is the highest pending in f's entry just before it: every
 	// operation at or below it was staged before the sync, and one staged
@@ -45,9 +57,15 @@ func (e *Engine) Commit(ctx context.Context, s entity.ShareID, f entity.FileID, 
 	// journal's Sync returns the version it reached.
 	through, runs := e.pendingIn(f, off, n)
 	var over bool // a pending write in the extent overwrites committed content
+	if lab {
+		lt[1] = labsync.Now()
+	}
 	sctx, end := e.d.Tracer(ctx, "engine.sync")
 	marks, err := e.syncMarks(sctx, b, fileID(f))
 	end(err)
+	if lab {
+		lt[2], lt[3], lt[4] = labsync.Now(), labsync.Now(), labsync.Now()
+	}
 	if err != nil {
 		return vfserr.Verifier{}, 0, e.journalErr(err)
 	}
@@ -67,9 +85,16 @@ func (e *Engine) Commit(ctx context.Context, s entity.ShareID, f entity.FileID, 
 		if err != nil {
 			return vfserr.Verifier{}, 0, err
 		}
+		if lab {
+			lt[3], lt[4] = labsync.Now(), labsync.Now()
+		}
 		if over {
+			labOver = 1
 			if err := e.commitThrough(ctx, b, f, through); err != nil {
 				return vfserr.Verifier{}, 0, e.waitErr(b, f, err)
+			}
+			if lab {
+				lt[4] = labsync.Now()
 			}
 		}
 	}
@@ -149,14 +174,17 @@ func (e *Engine) marksWait(ctx context.Context, b *binding, s entity.ShareID, f 
 			}
 			checked = true
 		}
+		labA := labsync.Now()
 		if err := g.awaitMarks(ctx, read, failFast); err != nil {
 			return e.waitErr(b, f, err)
 		}
+		labsync.Add("mwait", "", labA, labsync.Now(), int64(read))
 		g.mu.Lock()
 		ok = covered(marks, g.marks.recorded)
 		g.mu.Unlock()
 		if !ok {
 			var err error
+			labsync.Add("mresync", "", labsync.Now())
 			if marks, err = e.syncMarks(ctx, b, fileID(f)); err != nil {
 				return e.journalErr(err)
 			}

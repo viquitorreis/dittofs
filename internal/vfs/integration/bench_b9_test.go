@@ -59,6 +59,9 @@ const (
 // splits, appends, holds and shared are totals over the b.N iterations, not per-op
 // values. holds and shared are reported for the held run only: the unheld run
 // holds nothing, so both would be 0 by construction.
+//
+// Each run also reports the steps of its write bursts, as stepRecorder lists
+// them; the appender's steps recorded during a burst count among them.
 func BenchmarkB9(b *testing.B) {
 	b.Run("stable/writers=64", func(b *testing.B) {
 		benchB9(b, vfs.FileSync, b9NoAppend)
@@ -120,6 +123,8 @@ func benchB9(b *testing.B, s vfs.Stability, appender b9Appender) {
 
 	var miss error
 
+	steps := stepSamples{}
+
 	var appended b9Appended
 
 	c.counts.TakeUpdates()
@@ -164,8 +169,11 @@ func benchB9(b *testing.B, s vfs.Stability, appender b9Appender) {
 			splits := c.splits()
 
 			took := make([]time.Duration, benchWriters)
+
+			c.steps.openWindow()
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
 				start := time.Now()
+				ctx = c.steps.withCallStart(ctx)
 				_, err := c.fs.Write(ctx, c.admin, vfs.Anonymous(c.files[w]), off, data, s)
 				took[w] = time.Since(start)
 
@@ -173,6 +181,8 @@ func benchB9(b *testing.B, s vfs.Stability, appender b9Appender) {
 			}); err != nil {
 				b.Fatalf("burst %d: a write failed: %v", bursts+1, err)
 			}
+
+			steps.add(c.steps.closeWindow())
 
 			n := c.counts.TakeUpdates().Updates
 			most, updates, bursts = max(most, n), updates+n, bursts+1
@@ -237,6 +247,7 @@ func benchB9(b *testing.B, s vfs.Stability, appender b9Appender) {
 	b.ReportMetric(float64(most), "txn/burst")
 	b.ReportMetric(float64(split), "splits")
 	b.ReportMetric(float64(updates)/float64(max(len(writes), 1)), "txn/write")
+	steps.report(b)
 
 	if appender != b9NoAppend {
 		b.ReportMetric(float64(appended.appends), "appends")

@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -122,6 +123,11 @@ const (
 // that a fixed handful of workers holds the rate.
 //
 // The profiler's heap slack for B7 is derived at b7HeapSlack.
+//
+// The run also reports the steps stepRecorder lists for its fsync bursts
+// after the warm-up, the bursts fsync-p99-µs counts, the storm's steps
+// recorded during a burst among them.
+// The steps are let go before the heap check, so they add nothing to it.
 func BenchmarkB7(b *testing.B) {
 	b.Run("overwrite/writers=64/chmod=1000ps", benchB7)
 }
@@ -260,7 +266,9 @@ func (s *storm) chmod(ctx context.Context, c *bench, j stormJob) {
 	s.mu.Unlock()
 
 	ch := vfs.AttrChange{Attrs: entity.Attrs{}.WithMode(j.mode)}
+	start := time.Now()
 	_, err := c.fs.SetAttr(ctx, c.admin, vfs.Target{H: c.files[j.file]}, ch)
+	c.steps.record("chmod", time.Since(start))
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -439,6 +447,8 @@ func benchB7(b *testing.B) {
 
 	var fsyncs []time.Duration
 
+	steps := stepSamples{}
+
 	most, evaluated, touchedAll, stormTotal := 0, 0, 0, 0
 
 	var stormed time.Duration
@@ -455,6 +465,7 @@ func benchB7(b *testing.B) {
 	})
 
 	b.ResetTimer()
+	labSyncStart(b)
 
 	for i := range b.N {
 		s := startStorm(ctx, c)
@@ -497,8 +508,12 @@ func benchB7(b *testing.B) {
 			from := time.Now()
 
 			took := make([]time.Duration, benchWriters)
+
+			c.steps.openWindow()
+			labsync.Add("win", "", 1, labsync.Now())
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
 				start := time.Now()
+				ctx = c.steps.withCallStart(ctx)
 				_, err := c.fs.Commit(ctx, c.admin, vfs.Anonymous(c.files[w]), 0, 0)
 				took[w] = time.Since(start)
 
@@ -506,6 +521,9 @@ func benchB7(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("burst %d of run %d: an fsync failed: %v", k+1, i+1, err)
 			}
+
+			labsync.Add("win", "", 0, labsync.Now())
+			burstSteps := c.steps.closeWindow()
 
 			engine, mixed := c.txns.take()
 			splits = c.splits() - splits
@@ -524,6 +542,8 @@ func benchB7(b *testing.B) {
 
 			if k >= 0 {
 				fsyncs = append(fsyncs, took...)
+
+				steps.add(burstSteps)
 			}
 
 			b.Logf(
@@ -620,6 +640,7 @@ func benchB7(b *testing.B) {
 	}
 
 	b.StopTimer()
+	labSyncEnd(b)
 	b.ReportMetric(0, "ns/op") // the run's wall time is not a latency: keep benchstat off it
 	b.ReportMetric(microseconds(percentile(fsyncs, 99)), "fsync-p99-µs")
 	b.ReportMetric(float64(most), "txn/stability-point")
@@ -627,6 +648,7 @@ func benchB7(b *testing.B) {
 	b.ReportMetric(float64(touchedAll)/float64(max(evaluated, 1)), "k/evaluated-burst")
 	b.ReportMetric(float64(stormTotal)/stormed.Seconds(), "chmods/s")
 	b.ReportMetric(slowest, "slowest-burst-chmods/s")
+	steps.report(b)
 
 	if bursts := b.N * (b5Bursts - 1); 2*evaluated < bursts {
 		b.Fatalf(

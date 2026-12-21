@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cubbit/dittofs/internal/labsync"
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	merrs "github.com/cubbit/dittofs/pkg/metadata/errors"
@@ -1004,6 +1005,11 @@ func (e *Engine) syncAndCommit(ctx context.Context, g *groupCommit, batch []capt
 	if len(batch) == 0 {
 		return failed, alone, nil
 	}
+	labT0 := labsync.Now()
+	var labT1, labT2 int64
+	defer func() {
+		labsync.Add("gcbatch", "", labT0, labT1, labT2, labsync.Now(), int64(len(batch)), map[bool]int64{true: 1}[withMarks])
+	}()
 	byShare := map[*binding][]journal.FileID{}
 	for _, c := range batch {
 		byShare[c.b] = append(byShare[c.b], fileID(c.f))
@@ -1016,6 +1022,7 @@ func (e *Engine) syncAndCommit(ctx context.Context, g *groupCommit, batch []capt
 			return failed, alone, err
 		}
 	}
+	labT1 = labsync.Now()
 	pending := make([]entity.PendingExistence, len(batch))
 	for i, c := range batch {
 		pending[i] = e.pending(c)
@@ -1026,6 +1033,10 @@ func (e *Engine) syncAndCommit(ctx context.Context, g *groupCommit, batch []capt
 		mw, read = g.readMarks()
 	}
 	ctx, end := e.d.Tracer(ctx, "engine.existence_commit", slog.Int("files", len(batch)))
+	labT2 = labsync.Now()
+	if mw != nil {
+		labsync.Add("gcread", "", labT2, int64(read))
+	}
 	recorded, err := e.commitSplit(ctx, pending, mw, failed, alone)
 	switch {
 	case recorded:
@@ -1056,6 +1067,7 @@ func (g *groupCommit) readMarks() (*entity.MarksWrite, uint64) {
 // recorded notes mw's marks, of the read-th read, as recorded, then hands
 // them to the journal.
 func (g *groupCommit) recorded(mw *entity.MarksWrite, read uint64) {
+	labsync.Add("gcrec", "", labsync.Now(), int64(read))
 	g.mu.Lock()
 	g.marks.recorded, g.marks.readAt = mw.Marks, read
 	g.marks.backoff, g.marks.notBefore = 0, time.Time{}
@@ -1108,6 +1120,8 @@ func (g *groupCommit) marksDue() time.Duration {
 // failed write, and wakes the waiters.
 func (g *groupCommit) commitMarks(ctx context.Context) {
 	if mw, read := g.readMarks(); mw != nil {
+		labT := labsync.Now()
+		defer func() { labsync.Add("gcmarks", "", labT, labsync.Now(), int64(read)) }()
 		if err := g.e.commitMarksAlone(ctx, mw); err == nil {
 			g.recorded(mw, read)
 		} else {

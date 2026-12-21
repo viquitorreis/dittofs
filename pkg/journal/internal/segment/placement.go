@@ -1,6 +1,7 @@
 package segment
 
 import (
+	"github.com/cubbit/dittofs/internal/labsync"
 	"sync"
 
 	"github.com/cubbit/dittofs/pkg/journal/internal/core"
@@ -87,6 +88,7 @@ func (ss *Streams) place(file core.FileID) int {
 		return i
 	}
 	i = ss.pick(file)
+	labsync.Add("place", "", labsync.Now(), int64(i))
 	ss.placed.where[file] = i
 	return i
 }

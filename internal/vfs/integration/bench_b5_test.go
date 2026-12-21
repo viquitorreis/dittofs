@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"slices"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ const b5Bursts = 8
 // the 6th slowest, and the 64 fsyncs of a burst wait on one commit, so it is
 // about the slowest burst's commit, not the latency of one fsync among many.
 // Its name, fsync-p99-µs, is the v1 baseline's, so benchstat pairs the two.
+// The append and overwrite runs also report the steps of their fsync bursts,
+// as stepRecorder lists them.
 func BenchmarkB5(b *testing.B) {
 	b.Run("append/writers=64", benchB5Append)
 	b.Run("append-interval/writers=64", benchB5AppendInterval)
@@ -63,6 +66,8 @@ func benchB5Append(b *testing.B) {
 
 	var fsyncs []time.Duration
 
+	steps := stepSamples{}
+
 	most, mostMarks, mostOthers, mostBoth := 0, 0, 0, 0
 
 	b.ResetTimer()
@@ -83,8 +88,12 @@ func benchB5Append(b *testing.B) {
 			c.txns.takeTxns()
 
 			took := make([]time.Duration, benchWriters)
+
+			c.steps.openWindow()
+
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
 				start := time.Now()
+				ctx = c.steps.withCallStart(ctx)
 				_, err := c.fs.Commit(ctx, c.admin, vfs.Anonymous(c.files[w]), 0, 0)
 				took[w] = time.Since(start)
 
@@ -92,6 +101,8 @@ func benchB5Append(b *testing.B) {
 			}); err != nil {
 				b.Fatalf("burst %d of run %d: an fsync failed: %v", k+1, i+1, err)
 			}
+
+			steps.add(c.steps.closeWindow())
 
 			updates := c.counts.TakeUpdates().Updates
 			txns := c.txns.takeTxns()
@@ -136,6 +147,7 @@ func benchB5Append(b *testing.B) {
 	b.ReportMetric(float64(mostMarks), "marks-txn/burst")
 	b.ReportMetric(float64(mostBoth), "marks-and-other-txn/burst")
 	b.ReportMetric(float64(mostOthers), "other-txn/burst")
+	steps.report(b)
 }
 
 // benchB5AppendInterval appends with no fsync, at the benchmark's existence
@@ -256,12 +268,17 @@ func benchB5Overwrite(b *testing.B) {
 
 	var fsyncs []time.Duration
 
+	steps := stepSamples{}
+
 	most := 0
 
 	b.ResetTimer()
+	labSyncStart(b)
 
 	for i := range b.N {
 		for k := range b5Bursts {
+			labStop := labBoxStart(time.Millisecond)
+			labsync.Add("wphase", "", labsync.Now())
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
 				ref := vfs.Anonymous(c.files[w])
 				_, err := c.fs.Write(ctx, c.admin, ref, int64(k)*mib, data, vfs.Unstable)
@@ -276,15 +293,26 @@ func benchB5Overwrite(b *testing.B) {
 			splits := c.splits()
 
 			took := make([]time.Duration, benchWriters)
+
+			c.steps.openWindow()
+			labsync.Add("win", "", 1, labsync.Now())
+
 			if err := together(ctx, benchWriters, func(ctx context.Context, w int) error {
 				start := time.Now()
+				lv := labsync.Now()
+				ctx = c.steps.withCallStart(ctx)
 				_, err := c.fs.Commit(ctx, c.admin, vfs.Anonymous(c.files[w]), 0, 0)
 				took[w] = time.Since(start)
+				labsync.Add("vcall", "", lv, labsync.Now(), int64(w))
 
 				return err
 			}); err != nil {
 				b.Fatalf("burst %d of run %d: an fsync failed: %v", k+1, i+1, err)
 			}
+
+			labsync.Add("win", "", 0, labsync.Now())
+			labStop()
+			steps.add(c.steps.closeWindow())
 
 			updates := c.counts.TakeUpdates().Updates
 			committed := c.txns.takeTxns()
@@ -321,7 +349,9 @@ func benchB5Overwrite(b *testing.B) {
 	}
 
 	b.StopTimer()
+	labSyncEnd(b)
 	b.ReportMetric(0, "ns/op") // waits and polling are in the wall time: keep benchstat off it
 	b.ReportMetric(microseconds(percentile(fsyncs, 99)), "fsync-p99-µs")
 	b.ReportMetric(float64(most), "txn/burst")
+	steps.report(b)
 }

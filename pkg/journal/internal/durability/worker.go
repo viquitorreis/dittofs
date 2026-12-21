@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"log/slog"
 	"slices"
 	"time"
@@ -66,6 +67,11 @@ func (d *Durability) run(st *stream) {
 		// The pass's own reading, the stamp Track gives a record while a
 		// timer is outstanding: read before anything of the pass, so it is
 		// never later than any record the pass goes on to see.
+		lab := labsync.On.Load()
+		var lt [7]int64
+		if lab {
+			lt[0] = labsync.Now()
+		}
 		passNow := d.clock.Elapsed()
 		st.mu.Lock()
 		st.passAt = max(st.passAt, passNow)
@@ -80,10 +86,34 @@ func (d *Durability) run(st *stream) {
 		if d.afterHolds != nil {
 			d.afterHolds()
 		}
+		if lab {
+			lt[1] = labsync.Now()
+		}
 		d.drainCorrupt(st)
+		if lab {
+			lt[2] = labsync.Now()
+		}
 		d.complete(st)
+		if lab {
+			lt[3] = labsync.Now()
+		}
 		d.stamp(st)
+		if lab {
+			lt[4] = labsync.Now()
+		}
+		syncsBefore := st.syncs.Load()
 		d.syncStep(st, fired)
+		if lab {
+			lt[5] = labsync.Now()
+			f := int64(0)
+			if fired {
+				f = 1
+			}
+			st.mu.Lock()
+			ledger := int64(len(st.ledger))
+			st.mu.Unlock()
+			labsync.Add("pass", "", int64(st.no), f, lt[0], lt[1], lt[2], lt[3], lt[4], lt[5], int64(st.syncs.Load()-syncsBefore), ledger)
+		}
 		if fire == nil {
 			fire = d.arm(st)
 		}
@@ -152,12 +182,23 @@ func (d *Durability) syncStep(st *stream, fired bool) {
 		issued bool
 		err    error
 	)
+	labS := labsync.Now()
 	if waiter {
 		seg, issued, err = st.s.SyncSegmentForWaiter()
 	} else {
 		seg, issued, err = st.s.SyncSegment()
 	}
 	took := d.clock.Elapsed() - start
+	if labsync.On.Load() {
+		wv, iv := int64(0), int64(0)
+		if waiter {
+			wv = 1
+		}
+		if issued {
+			iv = 1
+		}
+		labsync.Add("round", "", int64(st.no), int64(seg), wv, iv, labS, labsync.Now())
+	}
 	if d.afterSync != nil {
 		d.afterSync()
 	}
@@ -280,6 +321,15 @@ func (d *Durability) complete(st *stream) {
 	if len(nos) == 0 {
 		return
 	}
+	labOn := labsync.On.Load()
+	var labStart, labLockWait, labLift, labReg int64
+	labFiles := map[core.FileID]struct{}{}
+	if labOn {
+		labStart = labsync.Now()
+		defer func() {
+			labsync.Add("complete", "", int64(st.no), labStart, labsync.Now(), int64(len(nos)), int64(len(labFiles)), labLockWait, labLift, labReg)
+		}()
+	}
 
 	for _, no := range nos {
 		st.mu.Lock()
@@ -319,15 +369,35 @@ func (d *Durability) complete(st *stream) {
 			// original names the verified place before any registration,
 			// and serve from it, so the table still never names a copy of
 			// an unsynced record; registering at the append is the other way.
+			var r0 int64
+			if labOn {
+				r0 = labsync.Now()
+			}
 			d.registerOriginal(st, *orig)
+			if labOn {
+				labReg += labsync.Now() - r0
+			}
+		}
+		var l0 int64
+		if labOn {
+			labFiles[w.File] = struct{}{}
+			l0 = labsync.Now()
 		}
 		unlock := d.domains.Lock(w.File)
+		if labOn {
+			l1 := labsync.Now()
+			labLockWait += l1 - l0
+			l0 = l1
+		}
 		if isContent(w) {
 			// st.mu is not held: the index takes the file's lock and the
 			// account is the caller's. The entry is done only after the
 			// lift, so a Sync that returns on it sees the lift. The lift's
 			// report is gated on the record's own place, the superseder's.
 			d.lift(w.File, w.Version, w.Extent, w.Loc)
+		}
+		if labOn {
+			labLift += labsync.Now() - l0
 		}
 		st.mu.Lock()
 		if i, ok := st.findLocked(no); ok {

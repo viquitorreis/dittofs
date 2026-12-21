@@ -2,6 +2,7 @@ package segment
 
 import (
 	"context"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"sync/atomic"
 	"time"
 
@@ -160,6 +161,11 @@ func (p *Pool) takeAtLocked(c Class, i int) (core.SegmentID, <-chan struct{}) {
 		// compares this take's arrival with.
 		p.cond.last = max(p.cond.last, now-p.cond.began)
 	}
+	labG := int64(1)
+	if p.cond.graded[id] {
+		labG = 2
+	}
+	labsync.Add("take", "", labsync.Now(), int64(id), labG, int64(c))
 	if p.cond.graded[id] {
 		delete(p.cond.graded, id)
 		p.cond.readyN.Add(-1)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"log/slog"
 	"sync"
 
@@ -163,8 +164,18 @@ func (e *Engine) syncMarks(ctx context.Context, b *binding, ids ...journal.FileI
 		return nil, journal.ErrClosed
 	}
 	for {
+		var lt0, lt1 int64
+		if labsync.On.Load() {
+			lt0 = labsync.Now()
+		}
 		marks, err := b.h.Sync(ctx, ids...)
+		if lt0 != 0 {
+			lt1 = labsync.Now()
+		}
 		ro := e.drain(b)
+		if lt0 != 0 {
+			labsync.Add("esync", "", lt0, lt1, labsync.Now(), int64(len(ids)))
+		}
 		var failed *journal.SyncError
 		if !errors.As(err, &failed) {
 			if ro.ReadOnly && !errors.Is(err, journal.ErrJournalReadOnly) {

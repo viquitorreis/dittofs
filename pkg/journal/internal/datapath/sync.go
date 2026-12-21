@@ -3,6 +3,7 @@ package datapath
 import (
 	"context"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 
 	"github.com/cubbit/dittofs/pkg/journal/internal/core"
 	"github.com/cubbit/dittofs/pkg/journal/internal/format"
@@ -37,6 +38,10 @@ func (c *Core) Sync(ctx context.Context, s *Share, ids ...core.FileID) ([]core.S
 // it (RFC 28 section 3.3's offer rule); a nil applied is the public Sync,
 // failing closed everywhere. Every other rule of Sync is this method's own.
 func (c *Core) sync(ctx context.Context, s *Share, applied map[core.FileID]core.Version, ids ...core.FileID) ([]core.SyncMark, error) {
+	var lt0 int64
+	if labsync.On.Load() {
+		lt0 = labsync.Now()
+	}
 	exit, err := beginCall(ctx, s)
 	if err != nil {
 		return nil, err
@@ -91,6 +96,10 @@ func (c *Core) sync(ctx context.Context, s *Share, applied map[core.FileID]core.
 	// refusal here would fail removals the journal made durable. Overturned
 	// if RFC 1 §5.4 comes to refuse every Sync on a read-only journal, which
 	// would change the engine's undid contract with it.
+	if lt0 != 0 {
+		lt1 := labsync.Now()
+		defer func() { labsync.Add("dpsync", "", lt0, lt1, labsync.Now()) }()
+	}
 	return c.dur.Sync(ctx, ids...)
 }
 

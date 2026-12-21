@@ -3,6 +3,7 @@ package badgerkv
 import (
 	"errors"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -157,10 +158,13 @@ func (y *syncer) syncWaiting() {
 	// A snapshot opened now waits until every commit at or below its version
 	// has been written, so the sync below covers them all, and among them every
 	// waiter, which joined only once its own commit was written.
+	labT0 := labsync.Now()
 	r := y.db.NewTransaction(false)
 	ts := r.ReadTs()
 	r.Discard()
+	labT1 := labsync.Now()
 	err := y.syncFiles()
+	labsync.Add("kvround", "", labT0, labT1, labsync.Now(), int64(len(batch)))
 	y.syncs.Add(1)
 	if err == nil {
 		y.synced.Store(ts)

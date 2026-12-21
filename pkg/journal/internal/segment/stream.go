@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/cubbit/dittofs/internal/labsync"
 	"io"
 	"math"
 	"slices"
@@ -1905,6 +1906,17 @@ func (s *Stream) SyncSegmentForWaiter() (id core.SegmentID, issued bool, err err
 }
 
 func (s *Stream) syncSegment(waiter bool) (id core.SegmentID, issued bool, err error) {
+	var labT0, labT1, labT2, labT3, labThrough, labPrev int64
+	if labsync.On.Load() {
+		labT0 = labsync.Now()
+		defer func() {
+			w := int64(0)
+			if waiter {
+				w = 1
+			}
+			labsync.Add("segsync", "", int64(id), labT0, labT1, labT2, labT3, labsync.Now(), labThrough, labPrev, w)
+		}()
+	}
 	s.appendMu.Lock()
 	if s.closed {
 		s.appendMu.Unlock()
@@ -1955,6 +1967,10 @@ func (s *Stream) syncSegment(waiter bool) (id core.SegmentID, issued bool, err e
 	defer s.leaveDrain()
 
 	through := s.tracker.syncStart()
+	labThrough, labPrev = through, s.tracker.synced
+	if labT0 != 0 {
+		labT1 = labsync.Now()
+	}
 	// The stream cannot move while the fsync runs: the sync is counted in the
 	// drain, a seal waits for it before it seals, and the end's notifier —
 	// which the roll over an ended segment waits out — waits for it too, so
@@ -1966,7 +1982,13 @@ func (s *Stream) syncSegment(waiter bool) (id core.SegmentID, issued bool, err e
 	if s.fsyncHook != nil {
 		s.fsyncHook(id, true, waiter)
 	}
+	if labT0 != 0 {
+		labT2 = labsync.Now()
+	}
 	err = ref.Sync()
+	if labT0 != 0 {
+		labT3 = labsync.Now()
+	}
 	if s.fsyncHook != nil {
 		s.fsyncHook(id, false, waiter)
 	}
