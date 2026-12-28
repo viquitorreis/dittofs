@@ -75,7 +75,7 @@ jobs:
           DITTOFS_FDB_CLUSTER_FILE="$HOME/.cache/dittofs-fdb/data/fdb.cluster"
           DITTOFS_FDB_TLS_DIR="$HOME/.cache/dittofs-fdb/data-tls"
           go test -tags=foundationdb -race -count=1 -timeout=20m
-          -run '^(TestConformance|TestNowAcrossNodes|TestUnknownCommitOutcomeNotReapplied|TestSweepClearsOnlyOldMarks|TestOpenIsolatesAndClears|TestStoreConformanceFDB|TestStoreConformanceFDBFrozenClock|TestKeyFloorFDB|TestZeroRefCommitFDB|TestCommitStopsAtKFDB|FuzzNamespaceFDB|TestScanSkipsTheBackendsOwnRows|TestOpenRefusesAMissingTLSFile|TestOpenRefusesOtherTLSFiles|TestDatabaseBeforeOpenFixesTheClientWithoutTLS|TestOpenOverTLS|TestOpenOverTLSRefusesAnotherCA)$'
+          -run '^(TestConformance|TestNowAcrossNodes|TestUnknownCommitOutcomeNotReapplied|TestSweepClearsOnlyOldMarks|TestOpenIsolatesAndClears|TestStoreConformanceFDB|TestStoreConformanceFDBFrozenClock|TestKeyFloorFDB|TestZeroRefCommitFDB|TestInspectRefs.*|TestCommitStopsAtKFDB|FuzzNamespaceFDB|TestScanSkipsTheBackendsOwnRows|TestOpenRefusesAMissingTLSFile|TestOpenRefusesOtherTLSFiles|TestDatabaseBeforeOpenFixesTheClientWithoutTLS|TestOpenOverTLS|TestOpenOverTLSRefusesAnotherCA)$'
           ./pkg/metadata/kv/fdbkv/... ./pkg/metadata/
 
       # Only a push run saves: a pull request run reads its base branch's

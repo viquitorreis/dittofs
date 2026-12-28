@@ -38,7 +38,8 @@ func TestReadsAnswerAlikeAfterARetry(t *testing.T) {
 	lc := &lateConflict{}
 	f := newContentFix(t, func(db kv.KV) kv.KV { lc.KV = db; return lc })
 	a := chunk(1)
-	f.commit(f.file(mib), carry(a), ref(0, mib, a, 1, 1))
+	file := f.file(mib)
+	f.commit(file, carry(a), ref(0, mib, a, 1, 1))
 	f.commit(f.file(mib), carry(a), ref(0, mib, a, 1, 1)) // its block is born retired, due at once
 	// A count Check reports.
 	rec, _ := f.chunkRec(a)
@@ -66,6 +67,14 @@ func TestReadsAnswerAlikeAfterARetry(t *testing.T) {
 				n++
 				answer += fmt.Sprintln(h, err)
 			}
+			return n, answer
+		}},
+		{"Inspect.Refs", func() (n int, answer string) {
+			for c, err := range f.s.Inspect().Refs(ctx, f.share, file, 0) {
+				n++
+				answer += fmt.Sprintln(c, err)
+			}
+
 			return n, answer
 		}},
 		{"Check", func() (int, string) {

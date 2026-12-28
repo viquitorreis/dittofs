@@ -1,6 +1,8 @@
 package metadata
 
 import (
+	"fmt"
+	"math"
 	"time"
 
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
@@ -32,6 +34,53 @@ func refKey(share entity.ShareID, file entity.FileID, offset int64) []byte {
 
 func refsPrefix(share entity.ShareID, file entity.FileID) []byte {
 	return fileSub(share, file, keys.FRef)
+}
+
+// historyRefKey is a ref a snapshot still sees after it was superseded at
+// the cut died: its live key's suffix under the file's history, then died.
+func historyRefKey(
+	share entity.ShareID,
+	file entity.FileID,
+	offset int64,
+	died entity.SnapshotCut,
+) []byte {
+	//nolint:gosec // a ref's offset is never negative
+	k := keys.Uint64(historyRefsPrefix(share, file), uint64(offset))
+
+	return keys.Uint64(k, uint64(died))
+}
+
+func historyRefsPrefix(share entity.ShareID, file entity.FileID) []byte {
+	return append(historyPrefix(share, file), keys.FRef)
+}
+
+// parseRefKey reads the offset of a live ref from rest, its key past the
+// prefix. A live ref's cut is zero. An offset no ref can end after is
+// refused, so the offset after one read is always a valid one.
+func parseRefKey(rest []byte) (int64, entity.SnapshotCut, error) {
+	n, left, err := keys.ReadUint64(rest)
+	if err != nil || len(left) > 0 || n >= math.MaxInt64 {
+		return 0, 0, fileRecord(fmt.Errorf("%w: ref key ending %x", errMalformed, rest))
+	}
+
+	return int64(n), 0, nil
+}
+
+// parseHistoryRefKey reads the offset and the cut of a history ref from
+// rest, its key past the prefix, and refuses an offset as parseRefKey does.
+// A zero cut is refused: the ref would pass for a live one.
+func parseHistoryRefKey(rest []byte) (int64, entity.SnapshotCut, error) {
+	n, left, err := keys.ReadUint64(rest)
+	if err == nil {
+		var died uint64
+
+		died, left, err = keys.ReadUint64(left)
+		if err == nil && len(left) == 0 && died != 0 && n < math.MaxInt64 {
+			return int64(n), entity.SnapshotCut(died), nil
+		}
+	}
+
+	return 0, 0, fileRecord(fmt.Errorf("%w: history ref key ending %x", errMalformed, rest))
 }
 
 func removalKey(share entity.ShareID, file entity.FileID, version entity.JournalVersion) []byte {

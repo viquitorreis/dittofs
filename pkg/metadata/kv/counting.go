@@ -50,9 +50,6 @@ type tally struct {
 	readKind, writeKind int
 	// obs, when set, is handed each read call's duration.
 	obs Observer
-	// inCaller is the time the running scan's caller has spent in its loop
-	// body.
-	inCaller time.Duration
 	// failed is whether a read call answered an error of the backend's,
 	// which fn may then return as its own.
 	failed bool
@@ -308,9 +305,9 @@ func first(keys [][]byte) []byte {
 }
 
 // countScan counts the records s yields and, when observed, times the scan:
-// the time spent in the backend, not in the caller's loop body. That time
-// accumulates on the tally, saved and restored around the scan, so a scan
-// nested in another's loop body leaves the outer one's count as it was.
+// the time spent in the backend, not in the caller's loop body. Each scan
+// keeps its own, so scans nested in one another or read in turns are each
+// timed apart.
 func countScan(s iter.Seq2[KeyValue, error], c *tally) iter.Seq2[KeyValue, error] {
 	if c.obs == nil {
 		return func(yield func(KeyValue, error) bool) {
@@ -326,12 +323,13 @@ func countScan(s iter.Seq2[KeyValue, error], c *tally) iter.Seq2[KeyValue, error
 		}
 	}
 	return func(yield func(KeyValue, error) bool) {
-		start, outer := time.Now(), c.inCaller
-		c.inCaller = 0
+		var inCaller time.Duration
+
+		start := time.Now()
 		defer func() {
-			c.obs.Call(CallScan, time.Since(start)-c.inCaller)
-			c.inCaller = outer
+			c.obs.Call(CallScan, time.Since(start)-inCaller)
 		}()
+
 		for kv, err := range s {
 			if err == nil {
 				c.Scanned++
@@ -339,7 +337,7 @@ func countScan(s iter.Seq2[KeyValue, error], c *tally) iter.Seq2[KeyValue, error
 			c.answered(err)
 			t := time.Now()
 			more := yield(kv, err)
-			c.inCaller += time.Since(t)
+			inCaller += time.Since(t)
 			if !more {
 				return
 			}

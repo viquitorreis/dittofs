@@ -30,6 +30,7 @@ func Run(t *testing.T, open Opener) {
 		{"OwnerAndGroupInOneChange", testOwnerAndGroupInOneChange},
 		{"CommitRefusesRepeatedChunk", testCommitRefusesRepeatedChunk},
 		{"IntendAcceptsTheSameIntentAgain", testIntendAcceptsTheSameIntentAgain},
+		{"InspectRefs", testInspectRefs},
 		{"ExistenceVersions", testExistenceVersions},
 		{"PrivilegedReadOnlyGrant", testPrivilegedReadOnlyGrant},
 		{"Times", testTimes},

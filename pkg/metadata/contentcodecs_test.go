@@ -146,6 +146,10 @@ func TestContentKeyGolden(t *testing.T) {
 		{"overwrite", overwriteKey(sid, fid, 7), "01" + s + f + "08" + hexU64(7)},
 		{"removal", removalKey(sid, fid, entity.VersionOf(7)), "01" + s + f + "07" + v16(7)},
 		{"ref", refKey(sid, fid, 7), "01" + s + f + "09" + hexU64(7)},
+		{
+			"history ref", historyRefKey(sid, fid, 7, 9),
+			"01" + s + f + "0a09" + hexU64(7) + hexU64(9),
+		},
 		{"existence fence", existenceFenceKey(sid, fid), "01" + s + f + "0b"},
 		{"offload fence", offloadFenceKey(sid, fid), "01" + s + f + "0c"},
 		{"namespaces", namespacesKey(sid), "02" + s + "03"},
