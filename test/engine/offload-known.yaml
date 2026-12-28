@@ -1,8 +1,8 @@
 # The engine's offload rows that fail today, one entry per test, never a pattern, each naming
-# the epic expected to turn it green. Every row composes the carver, the chain and the syncer;
-# the fixture composes the carver and the chain, so each fails at its refusal of the syncer
-# until that is composed; the entry keys on the test's name, so the shared refusal describes
-# only that test.
+# the epic expected to turn it green. Most rows compose the carver, the chain and the syncer;
+# the fixture does not compose the syncer yet, so those fail at its refusal of the syncer, and
+# the others at the message their entry gives. The entry keys on the test's name, so a shared
+# refusal describes only that test.
 # A test whose legs are subtests has an entry per subtest and none of its own: the grader
 # counts a parent failing only through known subtests as known.
 # A test that starts to pass fails the run: remove its entry in the change that turned it green.

@@ -2,8 +2,11 @@ package enginetest
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
+	"github.com/cubbit/dittofs/pkg/metadata/metadatatest"
 )
 
 // AcknowledgeLoss is the operator's acknowledgement that the journal of
@@ -129,10 +132,32 @@ func (f *Fixture) ImportRef(share entity.ShareID, id entity.FileID, version uint
 	f.t.Fatal(refuse("the import of a ref"))
 }
 
-// DropRefs deletes every committed ref record of file id from the store,
-// behind the engine and the journal, so a restart finds offloaded bits no ref
-// justifies. It refuses by name until the fixture composes Refs.
+// DropRefs deletes every committed ref record of file id of the first share
+// from the store, behind the engine and the journal, so a restart finds
+// offloaded bits no ref justifies. The file keeps its content, which reads as
+// not yet offloaded, and the counts of its chunks go down with its refs. It
+// needs WithRefs, and fails the test on a file with a history ref and on one
+// with no ref in the first share.
 func (f *Fixture) DropRefs(id entity.FileID) {
 	f.t.Helper()
-	f.t.Fatal(refuse("the deletion of a file's refs"))
+
+	if err := f.dropRefs(id); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// dropRefs is DropRefs, answering its failure.
+func (f *Fixture) dropRefs(id entity.FileID) error {
+	if !slices.Contains(f.asked, refs) {
+		return errors.New("fixture: DropRefs needs WithRefs")
+	}
+
+	ctx, share := f.t.Context(), f.Share
+
+	err := metadatatest.DropRefs(ctx, f.kv, f.FS.Store, share.ID, share.Namespace, id)
+	if err != nil {
+		return fmt.Errorf("fixture: drop the refs of file %v: %w", id, err)
+	}
+
+	return nil
 }

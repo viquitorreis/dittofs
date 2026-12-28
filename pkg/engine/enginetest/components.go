@@ -22,7 +22,7 @@ func (c component) String() string {
 // builtComponents is every component the fixture can compose. Only this file
 // names what is composed: the epic that composes a component adds it here and
 // builds it in the same change.
-func builtComponents() []component { return []component{carver, chain} }
+func builtComponents() []component { return []component{carver, chain, refs} }
 
 // WithCarver asks for the carver and the assembler, as the node's content
 // wiring builds them. Every start composes them, through the content
@@ -40,8 +40,13 @@ func WithChain() Option { return asking(chain) }
 // drives every pass through RunPass or RunPassUpTo.
 func WithSyncer() Option { return asking(syncer) }
 
-// WithRefs asks for the block reference records over the fixture's store; New
-// refuses it by name until the fixture composes it.
+// WithRefs asks for the block reference records over the fixture's store,
+// which DropRefs needs.
+//
+// decision: the option counts as built though the engine is not handed the
+// records, as DropRefs needs the store alone and the engine's Deps has no
+// place for them yet. Overturned by the change that gives Deps that place: it
+// hands them over here.
 func WithRefs() Option { return asking(refs) }
 
 // NoReadaheadBytes is the read-ahead cap WithoutReadahead binds: one byte,
