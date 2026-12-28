@@ -2,7 +2,9 @@
 // drives the store through its public views only and never reads a key, so
 // any KV backend that passes kv/kvtest can run it as it is. WriteActive and
 // WriteActiveRaw are the exception, test support for other packages that
-// writes the installation record directly, since no call raises a version.
+// writes the installation record directly, since no call raises a version,
+// and so is DropRefs, which deletes ref records, since no call drops a ref
+// and keeps the file's content.
 package metadatatest
 
 import (
