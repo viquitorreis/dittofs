@@ -76,6 +76,7 @@ func newRig(t *testing.T, w *workload, batchSize int) *rig {
 
 	l := validLimits()
 	l.Batch = batchSize
+	l.Total = 1024 // room for every post of these tests, which are not about it
 	r.src = s.Register(w, l)
 	r.addTenant(tenantA)
 
@@ -94,12 +95,7 @@ func (r *rig) addTenant(id workqueue.TenantID) {
 func (r *rig) post(k workqueue.Key, nb time.Duration) {
 	r.t.Helper()
 
-	it := workqueue.Item{Key: k}
-	if nb != 0 {
-		it.NotBefore = epoch.Add(nb)
-	}
-
-	if !r.s.Post(r.src, it) {
+	if !r.s.Post(r.src, itemAt(k, nb)) {
 		r.t.Fatalf("Post(%v) = false, want true", k)
 	}
 }

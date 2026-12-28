@@ -10,15 +10,16 @@
 // reservations and cancellation apply to: a shard for the engine, a namespace
 // for GC.
 //
-// Dispatch runs, but backoff, the concurrency bounds, the reservations,
-// cancellation by tenant and the watchdog turns are not built yet: every
-// outcome acts as Done, and nothing turns or idles the loop.
+// Dispatch runs, but backoff, pausing, the fair shares of dispatch, the
+// concurrency bounds and the watchdog turns are not built yet: every outcome but
+// StopTenant acts as Done, a paused tenant is dispatched as any other, and
+// nothing turns or idles the loop.
 package workqueue
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"sync"
 	"time"
@@ -45,7 +46,9 @@ type Outcome uint8
 
 const (
 	// Done: the key leaves, or is pending again at once if a post marked it
-	// while it ran. Done resets the key's backoff.
+	// while it ran. While its tenant is above its reservation the key leaves
+	// even if marked, and the mark counts in Dropped. Done resets the key's
+	// backoff.
 	Done Outcome = iota
 	// Retry: the key backs off, with jitter, doubling from its tenant's
 	// BackoffMin to BackoffMax.
@@ -67,7 +70,8 @@ type Result struct {
 // the source rebuilds a tenant's pending work from its own durable records, and
 // re-derives from them any post the scheduler dropped.
 type Source interface {
-	// Rebuild posts t's pending work.
+	// Rebuild posts t's pending work. Its ctx ends with SetTenant's, and when t
+	// is cancelled or the scheduler stops.
 	Rebuild(ctx context.Context, t TenantID, post func(Item)) error
 	// Run works one batch; done is called once per item, as each finishes. An
 	// item Run returns without done is a Retry.
@@ -92,7 +96,7 @@ type Limits struct {
 type Tenant struct {
 	Weight                 int           // its share of its source
 	BackoffMin, BackoffMax time.Duration // jittered exponential backoff per key
-	Paused                 bool          // dispatch none of its entries; keep them, and grow no backoff
+	Paused                 bool          // hold back every entry, drop none for it, grow no backoff
 }
 
 // Stats is one tenant's figures within its source.
@@ -142,7 +146,7 @@ type Scheduler struct {
 	quit   chan struct{} // closed by Stop
 	exited chan struct{} // closed when the dispatcher returns
 
-	ctx    context.Context // every Run's; Stop cancels it
+	ctx    context.Context // every Run's and Rebuild's; Stop cancels it
 	cancel context.CancelFunc
 	runs   sync.WaitGroup
 }
@@ -204,6 +208,8 @@ func (s *Scheduler) Register(src Source, l Limits) SourceID {
 		limits:  l,
 		tenants: map[TenantID]*tenant{},
 		staging: map[TenantID]*tenant{},
+		runs:    map[*run]struct{}{},
+		held:    map[Key]*run{},
 	})
 
 	return SourceID(len(s.sources) - 1)
@@ -247,23 +253,19 @@ func (s *Scheduler) Post(src SourceID, it Item) bool {
 		return false
 	}
 
-	t, live := so.tenants[it.Key.Tenant], true
-	if t == nil {
-		t, live = so.staging[it.Key.Tenant], false
-	}
-
+	t, live := so.tenant(it.Key.Tenant)
 	if t == nil {
 		return false
 	}
 
 	s.seq++
-	t.post(it, s.due(it.NotBefore), s.seq)
+	kept := t.post(it, s.due(it.NotBefore), s.seq, so.held[it.Key] != nil)
 
-	if live {
+	if kept && live {
 		s.wakeUp()
 	}
 
-	return true
+	return kept
 }
 
 // source returns src's registration, or nil for an ID Register never gave.
@@ -291,18 +293,10 @@ func (s *Scheduler) due(notBefore time.Time) time.Duration {
 	return now + min(wait, math.MaxInt64-now)
 }
 
-// CancelTenant drops t's entries in src and cancels its Runs; it refuses t's
-// posts until SetTenant.
-func (s *Scheduler) CancelTenant(src SourceID, t TenantID) {}
-
-// WaitTenant returns once every Run of t in src that was in flight at the call
-// has returned.
-func (s *Scheduler) WaitTenant(ctx context.Context, src SourceID, t TenantID) error {
-	return errors.ErrUnsupported
-}
-
 // Stats returns src's figures per tenant, nil for an unknown src. A tenant
-// whose Rebuild still runs is not yet in it.
+// cancelled with a Run in flight stays in it, with no entries, until that Run
+// returns: added back before that, its counters continue. A tenant whose Rebuild
+// still runs is not yet in it, but for such a Run.
 func (s *Scheduler) Stats(src SourceID) map[TenantID]Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -313,17 +307,31 @@ func (s *Scheduler) Stats(src SourceID) map[TenantID]Stats {
 	}
 
 	now := s.clk.Elapsed()
-	out := make(map[TenantID]Stats, len(so.tenants))
+	rows := maps.Clone(so.tenants)
 
-	for id, t := range so.tenants {
+	// A cancelled tenant has no entries left, only its row.
+	for r := range so.runs {
+		if rows[r.t.id] == nil {
+			rows[r.t.id] = r.t
+		}
+	}
+
+	out := make(map[TenantID]Stats, len(rows))
+
+	for id, t := range rows {
 		st := Stats{
-			Pending:  len(t.due),
-			Running:  len(t.entries) - len(t.due),
+			Pending:  len(t.due) + len(t.held),
+			Running:  len(t.entries) - len(t.due) - len(t.held),
 			Runs:     t.runs,
+			Dropped:  t.dropped,
 			LastDone: t.lastDone,
 		}
-		if len(t.due) > 0 && t.due[0].due <= now {
-			st.OldestPending = now - t.due[0].due
+
+		// A held entry is due and not dispatched as any other.
+		for _, h := range []dueHeap{t.due, t.held} {
+			if len(h) > 0 {
+				st.OldestPending = max(st.OldestPending, now-h[0].due)
+			}
 		}
 
 		out[id] = st
