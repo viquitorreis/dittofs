@@ -429,7 +429,9 @@ func TestTheLastGroupCommitOverridesAStaleRetryBackoff(t *testing.T) {
 	// made due by advancing the clock, and its first batch fails, settling
 	// a 100 ms backoff on the frozen clock. The backoff is settled state,
 	// waited on as such, not a count of the loop's passes.
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(25 * time.Hour)
 	eventually(t, "the failed batch backs the file off", func() bool { return u.e.Failing(u.rec, f) })
 
@@ -481,7 +483,9 @@ func TestAFailingStoreKeepsTheBackoffItsCloseEarned(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(25 * time.Hour)
 	eventually(t, "the failed batch backs the file off", func() bool { return u.e.Failing(u.rec, f) })
 

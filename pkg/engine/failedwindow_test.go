@@ -37,7 +37,9 @@ func TestAFailedWindowReachesTheNextCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.failWindow(f, 0, 4)
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(time.Second)
 	eventually(t, "the group commit runs", func() bool { return !u.e.HasEntry(f) })
 	if got, err := u.fs.Store.Files().Get(t.Context(), u.fs.Admin, h); err != nil || got.Size != 0 {

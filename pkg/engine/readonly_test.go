@@ -204,7 +204,9 @@ func TestTheGroupCommitCommitsNothingOverAReadOnlyJournal(t *testing.T) {
 	taken := make(chan struct{})
 	var once sync.Once
 	u.e.OnTake(func() { once.Do(func() { close(taken) }) })
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(time.Second)
 	<-taken
 	eventually(t, "the batch settles f", func() bool { return u.e.Due(u.rec, f) || !u.e.HasEntry(f) })

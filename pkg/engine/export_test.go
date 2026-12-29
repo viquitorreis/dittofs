@@ -201,6 +201,12 @@ func (e *Engine) WaitRaises(t testing.TB) {
 	}
 }
 
+// RaisesWaiting is how many version limit raises wait on the test clock to
+// retry, as WaitRaises tells it. TrackRaisesForTest is called first.
+func (e *Engine) RaisesWaiting() int {
+	return openTimers(e.raising.timers)
+}
+
 // MarkRaisedForTest records shard as raised by this process, as Start does.
 func (e *Engine) MarkRaisedForTest(shard entity.ShardID) {
 	e.mu.Lock()
@@ -441,6 +447,20 @@ func (e *Engine) DueNow(j Journal, f entity.FileID) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.due[f] != nil && g.due[f].now
+}
+
+// GroupCommitWaits reports whether journal j's group commit waits with its
+// timer set and has looked at every write noted before this call.
+func (e *Engine) GroupCommitWaits(j Journal) bool {
+	g := e.groupCommitFor(j, marks{})
+	if g.idleOrPark() != nil {
+		return false
+	}
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.parkTimer != nil
 }
 
 // Due reports whether f is on journal j's due set.

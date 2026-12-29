@@ -887,12 +887,12 @@ func TestRaiseRetriesWithBackoff(t *testing.T) {
 	for i, w := range waits {
 		s.e.WaitRaises(t)
 
-		if calls() != i+1 || s.clock.Pending() != 1 {
+		if calls() != i+1 || s.e.RaisesWaiting() != 1 {
 			t.Fatalf(
 				"after attempt %d: %d attempts, %d waits, want %d and 1",
 				i+1,
 				calls(),
-				s.clock.Pending(),
+				s.e.RaisesWaiting(),
 				i+1,
 			)
 		}
@@ -920,11 +920,11 @@ func TestRaiseRetriesWithBackoff(t *testing.T) {
 	g.open()
 	s.e.WaitRaises(t)
 
-	if calls() != 11 || s.clock.Pending() != 1 {
+	if calls() != 11 || s.e.RaisesWaiting() != 1 {
 		t.Fatalf(
 			"after the raise committed and ran again: %d attempts, %d waits, want 11 and 1",
 			calls(),
-			s.clock.Pending(),
+			s.e.RaisesWaiting(),
 		)
 	}
 
@@ -966,8 +966,8 @@ func TestRefusedLimitIsNotRetried(t *testing.T) {
 	drawN(t, s, 125)
 	s.e.WaitRaises(t)
 
-	if s.clock.Pending() != 0 {
-		t.Errorf("a refused limit waits to be retried: %d waits", s.clock.Pending())
+	if s.e.RaisesWaiting() != 0 {
+		t.Errorf("a refused limit waits to be retried: %d waits", s.e.RaisesWaiting())
 	}
 
 	// A draw at the refused limit must not wait for a raise that will not
@@ -1067,8 +1067,8 @@ func TestRefusalEndsARaiseWaitingToRetry(t *testing.T) {
 	drawWhileHeld(t, s, 125, newGate(t))
 	s.e.WaitRaises(t)
 
-	if s.clock.Pending() != 1 {
-		t.Fatalf("the failed raise is not waiting to retry: %d waits", s.clock.Pending())
+	if s.e.RaisesWaiting() != 1 {
+		t.Fatalf("the failed raise is not waiting to retry: %d waits", s.e.RaisesWaiting())
 	}
 
 	s.j.mu.Lock()
@@ -1090,8 +1090,8 @@ func TestRefusalEndsARaiseWaitingToRetry(t *testing.T) {
 	s.clock.Advance(10 * time.Millisecond)
 	s.e.WaitRaises(t)
 
-	if n := len(s.lc.raiseCalls()) - base; n != 0 || s.clock.Pending() != 0 {
-		t.Errorf("the raise ran on after the refusal: %d calls, %d waits", n, s.clock.Pending())
+	if n := len(s.lc.raiseCalls()) - base; n != 0 || s.e.RaisesWaiting() != 0 {
+		t.Errorf("the raise ran on after the refusal: %d calls, %d waits", n, s.e.RaisesWaiting())
 	}
 
 	for _, r := range logsAt(s, slog.LevelError) {

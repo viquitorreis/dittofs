@@ -98,7 +98,9 @@ func TestALoneWriteIsCommittedAtItsAge(t *testing.T) {
 	u, log := newLoggedUnit(t, time.Second, 64)
 	f := u.create(t, "a")
 	u.write(t, f, 0, []byte("abc"))
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	if u.e.Stats().PendingExistenceOps != 0 {
 		t.Fatal("committed before its age")
 	}
@@ -469,7 +471,9 @@ func TestAFileHeldByAnUncapturedOperationStaysDue(t *testing.T) {
 	taken := make(chan struct{})
 	var once sync.Once
 	u.e.OnTake(func() { once.Do(func() { close(taken) }) })
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(time.Second)
 	<-taken
 	eventually(t, "f is back on the due set", func() bool { return u.e.Due(u.rec, f) })
@@ -703,7 +707,9 @@ func TestABatchConflictSplitsBeforeTheConflictBound(t *testing.T) {
 	u.write(t, x, 0, []byte("x"))
 	u.clock.Advance(time.Millisecond)
 	u.write(t, a, 0, []byte("a"))
-	eventually(t, "the group commit's timer is set", func() bool { return u.clock.Pending() > 0 })
+	eventually(t, "the group commit's timer is set", func() bool {
+		return u.e.GroupCommitWaits(u.rec)
+	})
 	u.clock.Advance(time.Second) // a and x are both due now, so one batch takes both
 	// The bound is a wall-clock context deadline the injected clock does not
 	// drive, so eventually's bounded wait is the assertion. Nothing asks for a
@@ -874,7 +880,7 @@ func TestTheSplitIsBoundedOverAConflictingStore(t *testing.T) {
 
 			bad.Store(&x)
 			eventually(t, "the group commit's timer is set", func() bool {
-				return u.clock.Pending() > 0
+				return u.e.GroupCommitWaits(u.rec)
 			})
 			u.clock.Advance(time.Second) // all 64 are due now, so one batch takes them
 			// Each failing call is cut at the batch's 50 ms, a wall-clock
