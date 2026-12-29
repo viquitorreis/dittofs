@@ -145,6 +145,9 @@ const (
 	NSKeyseq byte = 0x07 // the key lock: NS‖ns‖keyseq‖target, the last keys object sequence
 	NSInfo   byte = 0x0A // the namespace's own record
 	NSShare  byte = 0x0B // namespace to share: NS‖ns‖share‖ShareID, empty
+	// 0x08 and 0x09 are the format's park and backup records.
+	NSCd byte = 0x0C // the encodings census's deltas: NS‖ns‖cd‖unique
+	NSCt byte = 0x0D // its folded totals: NS‖ns‖ct‖transform‖version‖kind‖keyID‖fingerprint
 
 	GcLease   byte = 0x01
 	GcRecheck byte = 0x02

@@ -344,6 +344,7 @@ suites:
       - go test -run=^$ -fuzz=^FuzzRemovalRecord$ -fuzztime=2m ./pkg/metadata/
       - go test -run=^$ -fuzz=^FuzzRef$ -fuzztime=2m ./pkg/metadata/
       - go test -run=^$ -fuzz=^FuzzBlockRecord$ -fuzztime=5m ./pkg/metadata/
+      - go test -run=^$ -fuzz=^FuzzCensusRecords$ -fuzztime=2m ./pkg/metadata/
       - go test -run=^$ -fuzz=^FuzzShardRecord$ -fuzztime=1m ./pkg/metadata/
       - go test -run=^$ -fuzz=^FuzzKeysObject$ -fuzztime=5m ./pkg/transform/keys/provider/
       - go test -run=^$ -fuzz=^FuzzSched$ -fuzztime=5m ./pkg/syncer/pool/internal/sched/

@@ -18,6 +18,7 @@ pkg/metadata/FuzzRemovalIndexKey owner=marmos91
 pkg/metadata/FuzzRemovalRecord owner=marmos91
 pkg/metadata/FuzzRef owner=marmos91
 pkg/metadata/FuzzBlockRecord owner=marmos91
+pkg/metadata/FuzzCensusRecords owner=marmos91
 pkg/metadata/FuzzShardRecord owner=marmos91
 pkg/transform/keys/provider/FuzzKeysObject owner=marmos91
 pkg/syncer/pool/internal/sched/FuzzSched owner=marmos91
