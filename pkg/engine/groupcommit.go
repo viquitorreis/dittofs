@@ -65,8 +65,9 @@ type groupCommit struct {
 	ctx    context.Context // the batches' context, cancelled at stop
 	cancel context.CancelFunc
 
-	removals *removalLoop // the journal's removal work
-	stopOnce sync.Once    // the stop is signalled once, however often Close joins it
+	removals *removalLoop  // the journal's removal work
+	queue    *journalQueue // the journal's work scheduler; nil on a closed one
+	stopOnce sync.Once     // the stop is signalled once, however often Close joins it
 
 	cap capState // the journal's refusals: passes running, failing steps, journal_full's figures
 
@@ -300,6 +301,9 @@ func (e *Engine) groupCommitFor(j Journal, open marks) *groupCommit {
 		close(g.removals.done)
 		return g
 	}
+
+	g.queue = newJournalQueue(e, open.dir)
+
 	if e.gcs == nil {
 		e.gcs = map[Journal]*groupCommit{}
 	}

@@ -102,17 +102,17 @@ func (e *Engine) beginLifecycle(id entity.ShareID, wants func(*binding) bool) (*
 }
 
 // Drop ends the share's journal tag (RFC 8 §2.3): the removal items it still
-// has on the loop, its files in the group commit, its handle, then the
-// whole-tag Forget of tag, and the writes that Forget dropped get their Done
-// once, charging nothing. tag is the share's tag as the store records it,
-// forgotten whether or not this engine ever attached the share: a share the
-// node refused at its start still has records of its tag in the journal. The
-// share must be unbound: its calls and batches have ended, or Drop answers
-// ErrInvalid. The binding stays, as a removed one that holds no handle, so the
-// share answers ErrStale and a repeated Drop only forgets again. A step that
-// fails leaves the rest to the retry. A share with no binding is recorded as
-// removed, as beginLifecycle says, and its tag forgotten; tag 0 forgets
-// nothing.
+// has on the loop, its files in the group commit, its entries in the journal's
+// work scheduler, its handle, then the whole-tag Forget of tag, and the writes
+// that Forget dropped get their Done once, charging nothing. tag is the
+// share's tag as the store records it, forgotten whether or not this engine
+// ever attached the share: a share the node refused at its start still has
+// records of its tag in the journal. The share must be unbound: its calls and
+// batches have ended, or Drop answers ErrInvalid. The binding stays, as a
+// removed one that holds no handle, so the share answers ErrStale and a
+// repeated Drop only forgets again. A step that fails leaves the rest to the
+// retry. A share with no binding is recorded as removed, as beginLifecycle
+// says, and its tag forgotten; tag 0 forgets nothing.
 //
 // ponytail: every dropped share keeps a removed binding in the share table,
 // one entry per share removed since the engine started. Keep a set of the
@@ -140,6 +140,8 @@ func (e *Engine) Drop(ctx context.Context, id entity.ShareID, tag journal.ShareT
 		if err := e.endShareWork(ctx, b); err != nil {
 			return err
 		}
+
+		b.gc.queue.drop(b)
 
 		// A close that failed may have left the handle open, as the
 		// journal's does, or closed it: a retry's close then answers

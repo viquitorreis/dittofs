@@ -169,6 +169,16 @@ type Engine struct {
 	// passing is the share passes in flight, which Close cancels and joins.
 	passing sharePasses
 
+	// adds ends every add of a share to its journal's work queue: Close
+	// cancels it as it begins, since it waits for the call that makes one.
+	adds struct {
+		ctx    context.Context
+		cancel context.CancelFunc
+	}
+
+	// work is a test's hooks on the work queues.
+	work workHooks
+
 	// retrying is the retried opens of the journals refused as unsuitable,
 	// one per device (RFC 8 §2.5), and the salvage loop: the context Close
 	// cancels, and the group that joins them.
@@ -250,6 +260,7 @@ func New(d Deps) (*Engine, error) {
 	e.raising.ctx, e.raising.cancel = context.WithCancel(context.Background())
 	e.retrying.ctx, e.retrying.cancel = context.WithCancel(context.Background())
 	e.passing.ctx, e.passing.cancel = context.WithCancel(context.Background())
+	e.adds.ctx, e.adds.cancel = context.WithCancel(context.Background())
 
 	return e, nil
 }
@@ -262,6 +273,9 @@ func New(d Deps) (*Engine, error) {
 // pressure lowers the cap, are the only relations between settings checked;
 // every other setting is checked alone. Check another once a reader needs
 // it.
+//
+// New retry bounds reach every share's entries in the work queues before Apply
+// returns.
 func (e *Engine) Apply(s Settings) error {
 	switch {
 	case s.ExistenceAge <= 0:
@@ -289,6 +303,8 @@ func (e *Engine) Apply(s Settings) error {
 		return fmt.Errorf("engine: fill low-water mark %v is not inside (0, 1)", s.FillLowWater)
 	}
 	e.settings.Store(&s)
+	e.applyWork()
+
 	return nil
 }
 
@@ -310,6 +326,13 @@ var errDevices = fmt.Errorf("engine: more than one journal device, and per-devic
 // its device. Each device's journal opens, and its shares attach, on their
 // own: a device whose open is refused leaves the others serving, and is
 // retried alone. Any other step's failure on one device fails Start.
+//
+// Once the shares are published, each journal's work queue is given its own
+// and then started, so no work of a journal runs before all its shares are in
+// (RFC 8 §6.1). A share the queue refuses is logged and stays served. A Close
+// that cuts one of those adds short ends Start with errClosed over shares
+// already published, which that Close closes.
+//
 // Start runs once: a second, or one while one runs, is refused.
 func (e *Engine) Start(ctx context.Context, shares []Share) error {
 	e.mu.Lock()
@@ -376,15 +399,46 @@ func (e *Engine) Start(ctx context.Context, shares []Share) error {
 		}
 	}
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
 
-	e.starting = false
-	e.lifecycleEnded()
+		e.starting = false
+		e.lifecycleEnded()
+	}()
 
 	if err != nil {
 		return err
 	}
+
+	e.publishStart(os, p, shares, unplaced, salvage)
+
+	// Outside the lifecycle mutex, as an add reads the journal's dirty files:
+	// starting still holds every Bind off, and Close waits for it.
+	for i := range os {
+		if vl := os[i].journal; vl != nil {
+			q := e.queueOf(vl.j)
+
+			if !e.addShares(q, q.claim(), os[i].table) {
+				err = errClosed
+			}
+		}
+	}
+
+	return err
+}
+
+// publishStart publishes what a Start whose steps all succeeded opened, and
+// starts the retries and the salvage rounds it leaves behind.
+func (e *Engine) publishStart(
+	os []opened,
+	p placement,
+	shares []Share,
+	unplaced map[entity.ShareID]error,
+	salvage error,
+) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	for i := range os {
 		e.publishOpened(&os[i])
@@ -417,8 +471,6 @@ func (e *Engine) Start(ctx context.Context, shares []Share) error {
 
 		go e.salvageLoop()
 	}
-
-	return nil
 }
 
 // publishOpened makes what start steps 1 to 5 left of one device the
@@ -584,7 +636,8 @@ func (e *Engine) startOver(
 // It is a read: of the engine's locks it takes only the lifecycle mutex,
 // which no content call takes, the condition set's, which is held for no
 // call but a condition's log line, each removal loop's, held for no run and no store call (a log
-// write can make either of the last two wait), and the unread raise times', held for no call;
+// write can make either of the last two wait), the unread raise times' and the group commits'
+// table's, held for no call, and each work scheduler's, held for no Rebuild and no Run;
 // it reads the share table and the counters without a lock and makes no I/O beyond each
 // journal's Stats. While a journal counts a suspect segment it also walks the journal's
 // segment listing, whose rows take each durability stream's mutex.
@@ -626,6 +679,8 @@ func (e *Engine) Stats() Stats {
 		if !e.closed.Load() {
 			js.Stats = &st
 		}
+
+		js.Work, js.WorkLimits = e.queueOf(j.j).stats()
 		js.TagShares = map[journal.ShareTag]entity.ShareID{}
 		for sid, b := range table {
 			if b.removed || b.j != j.j {

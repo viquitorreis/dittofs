@@ -296,9 +296,10 @@ type JournalStats struct {
 	TagShares  map[journal.ShareTag]entity.ShareID
 	Conditions []Condition
 	// Work is the journal's work scheduler's figures, keyed by each source's
-	// name as the engine registers it (offload, and removal, which runs
-	// removal batches and prunes), and then by shard: engine_queue_entries
-	// (Pending, Backoff and Running, by state),
+	// name as the engine registers it (offload, and removal, which holds no
+	// entry while the journal's removal loop runs the removals, whose backlog
+	// is RemovalsPending and OldestRemoval), and then by shard:
+	// engine_queue_entries (Pending, Backoff and Running, by state),
 	// engine_queue_oldest_pending_seconds,
 	// engine_queue_last_done_timestamp_seconds,
 	// engine_work_items_dropped_total (Dropped) and

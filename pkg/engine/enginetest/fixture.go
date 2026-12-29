@@ -238,6 +238,7 @@ type Fixture struct {
 	block                uint64                          // the engine's version block; zero is its default
 	free                 func(dir string) (int64, error) // the engine's free-space read; nil asks the filesystem
 	heapSlack            uint64                          // the live heap growth the test may leave; 0 is prof's default
+	dogs                 *watchdogs                      // the running engine's loops, which Liveness reads
 	svc                  Service                         // the service running now, built by compose
 	serving              bool                            // svc was started and is not yet stopped
 }
@@ -1422,7 +1423,7 @@ func (f *Fixture) startOrErr() error {
 		JournalPerDevice: f.perDevice,
 		Store:            f.FS.Store,
 		Clock:            f.Clock,
-		Watch:            monitor.NewWatchdog(f.Clock),
+		Watch:            monitor.NewWatchdog(f.Clock), // replaced below
 		Logger:           f.logger,
 		Journal:          append(f.journalOptions(), journal.WithSettings(f.settings)),
 	})
@@ -1431,6 +1432,12 @@ func (f *Fixture) startOrErr() error {
 	}
 	f.Opens = opens
 	f.composeOffload(ctx)
+	// New ones for each engine: a crashed process closes no loop.
+	f.dogs = &watchdogs{
+		clock: f.Clock,
+		dogs:  map[string]*monitor.Watchdog{},
+	}
+	d.Watch = f.dogs.loop
 	d.VersionBlock = f.block
 	d.FreeSpace = f.free
 	f.salvageDeps(&d)

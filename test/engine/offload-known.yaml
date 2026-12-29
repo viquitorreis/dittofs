@@ -379,7 +379,7 @@
   status: fail
   fix: planned
   category: feature
-  reason: 'RFC 8 section 8.1 removal wedge, the undecodable ref: a truncate over an undecodable ref record and a clone from a source whose ref record is undecodable retry at the backoff cap, removal_stalled names each, other removals complete, and both finish once repaired. The removal loop does not report through the work scheduler''s figures, so JournalStats.Work has no removal entry. Waits on the removal source on the work scheduler (epic 14), which turns it green.'
+  reason: 'RFC 8 section 8.1 removal wedge, the undecodable ref: a truncate over an undecodable ref record and a clone from a source whose ref record is undecodable retry at the backoff cap, removal_stalled names each, other removals complete, and both finish once repaired. The removal loop still runs the removals and gives the work scheduler none, so JournalStats.Work counts no retry of them. Waits on the removal source running them on the work scheduler (epic 14), which turns it green.'
   issue: '#6368'
 
 - test: TestRFC8A_VerifierUnchangedByAnOffloadedLoss

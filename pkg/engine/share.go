@@ -148,7 +148,9 @@ func (e *Engine) table() bindings {
 // a retried open (RFC 8 §2.5) answers ErrDelay too, and one whose journal's
 // metadata reconcile is still owed at start answers ErrUnavailable, every
 // time, and so does one the journal match refused, at start or at a Bind,
-// until the next start. The lifecycle mutex
+// until the next start. A share its journal's work queue refused is served all
+// the same: Bind answers ErrUnavailable, and each later Bind of it adds it
+// where it is missing. The lifecycle mutex
 // is held to read and swap the table, and across the journal's Share that
 // replaces a served share's limit, which does no I/O; never across I/O.
 func (e *Engine) Bind(ctx context.Context, s Share) error {
@@ -239,6 +241,13 @@ func (e *Engine) Bind(ctx context.Context, s Share) error {
 		if err == nil && s.Limit != b.share.Limit {
 			err = b.limit(s)
 		}
+
+		// Marked busy under this mutex, so one Bind alone makes the add, and
+		// no Drop runs with it.
+		mend := err == nil && b.gc.queue.lacks(b)
+		if mend {
+			e.busy[s.ID] = struct{}{}
+		}
 		e.mu.Unlock()
 
 		if err != nil {
@@ -253,7 +262,13 @@ func (e *Engine) Bind(ctx context.Context, s Share) error {
 			e.d.Logger.Warn("store change applies only when the share is bound again", "share", s.ID)
 		}
 
-		return nil
+		if !mend {
+			return nil
+		}
+
+		defer e.endCall(s.ID)
+
+		return e.addShare(b)
 	}
 
 	vl := e.journalOn(dir)
@@ -407,10 +422,11 @@ func (e *Engine) endCall(id entity.ShareID) {
 }
 
 // attach opens the share's handle on the journal above its floor, raises the
-// shard's incarnation, then writes the share's limit at the journal's and
-// publishes the binding (RFC 8 §2.5). A failure closes the handle and
-// publishes nothing; the incarnation and the limit, once raised, stay raised,
-// as neither is ever lowered.
+// shard's incarnation, then writes the share's limit at the journal's,
+// publishes the binding (RFC 8 §2.5) and adds the share to its journal's work
+// queue. A failure before the publish closes the handle and publishes nothing,
+// and one of the add keeps the share served; the incarnation and the limit,
+// once raised, stay raised, as neither is ever lowered.
 //
 // The incarnation is raised before the limit write, outside the journal's
 // raise lock, so a Bind waiting on the store for it never holds up another
@@ -448,9 +464,11 @@ func (e *Engine) attach(ctx context.Context, s Share, vl *versionLimit, raised b
 		return e.journalErr(vl.open.dir, err)
 	}
 
+	var b *binding
+
 	inc, err := e.raise(ctx, s, raised)
 	if err == nil {
-		err = e.limitAndPublish(ctx, s, vl, h, inc)
+		b, err = e.limitAndPublish(ctx, s, vl, h, inc)
 	}
 
 	if err != nil {
@@ -468,7 +486,13 @@ func (e *Engine) attach(ctx context.Context, s Share, vl *versionLimit, raised b
 		return err
 	}
 
-	return nil
+	// decision: the share is published before it is added to its journal's
+	// work queue, so an add that fails leaves it served, its writes safe in
+	// the journal, and a repeated Bind makes the add. The caller's ctx does
+	// not end the add, only Close does, as a share served by then must have
+	// its files offered. Publish after the add if the filesystem ever admits
+	// calls into a share whose Bind failed.
+	return e.addShare(b)
 }
 
 // limitAndPublish writes share s's limit at the journal's and publishes its
@@ -482,15 +506,15 @@ func (e *Engine) limitAndPublish(
 	vl *versionLimit,
 	h Handle,
 	inc uint64,
-) error {
+) (*binding, error) {
 	if err := vl.acquire(ctx); err != nil {
-		return err
+		return nil, err
 	}
 
 	defer vl.release()
 
 	if err := e.attachLimit(ctx, s, vl); err != nil {
-		return err
+		return nil, err
 	}
 
 	b := &binding{
@@ -506,7 +530,11 @@ func (e *Engine) limitAndPublish(
 	b.state.Store(uint32(s.State))
 	b.settings.Store(&s.Settings)
 
-	return e.publish(b)
+	if err := e.publish(b); err != nil {
+		return nil, err
+	}
+
+	return b, nil
 }
 
 // raise raises the shard's incarnation: keeping its grace instance when this

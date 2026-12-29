@@ -64,6 +64,40 @@ type starter struct {
 	journalClosed bool // the test closed the journal itself, so the engine's Close reports it
 }
 
+// apartClock is a starter's clock as its engine reads it. A work scheduler
+// waits on a clock of its own that stands still, since its heartbeat is as long
+// as the engine's retries: a wait pending or armed on the starter's clock is
+// then one of the loops a test drives. So no test of a starter sees a fault in
+// a scheduler's timing: its heartbeat and its backoffs never come due there.
+type apartClock struct {
+	*sim.TestClock
+
+	schedulers *sim.TestClock
+}
+
+func newApartClock(c *sim.TestClock) apartClock {
+	return apartClock{
+		TestClock:  c,
+		schedulers: sim.NewTestClock(c.Now()),
+	}
+}
+
+func (c apartClock) After(d time.Duration) <-chan struct{} {
+	pcs := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs)])
+
+	for {
+		f, more := frames.Next()
+		if strings.Contains(f.Function, "/pkg/workqueue.") {
+			return c.schedulers.After(d)
+		}
+
+		if !more {
+			return c.TestClock.After(d)
+		}
+	}
+}
+
 // openCall is one call of Deps.Open.
 type openCall struct {
 	dir    string
@@ -202,7 +236,7 @@ func newStarter(t *testing.T, opts ...starterOption) *starter {
 		Content:   s.fs.Store.Content(),
 		Lifecycle: s.lc,
 		Holds:     noHolds{},
-		Clock:     s.clock,
+		Clock:     newApartClock(s.clock),
 		Watch:     enginetest.Watch(s.clock),
 		Logger:    slog.New(s.logs),
 		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
 	"runtime"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cubbit/dittofs/pkg/engine"
+	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
@@ -56,8 +58,13 @@ func (u *unit) allocations(t *testing.T, f entity.FileID, want ...run) {
 	}
 }
 
-// noJournal is a journal handle any call of which panics.
+// noJournal is a journal handle any call of which panics, but the listing of
+// its dirty files, which the share's Bind reads.
 type noJournal struct{ engine.Handle }
+
+func (noJournal) DirtyFiles() iter.Seq2[journal.FileID, time.Time] {
+	return func(func(journal.FileID, time.Time) bool) {}
+}
 
 // Allocation answers from block metadata, never the journal: a committed
 // file the journal holds nothing of is still data, and no journal call is

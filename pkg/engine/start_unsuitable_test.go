@@ -510,8 +510,8 @@ func TestCloseTakesBackTheCloneALateAttachRebuilt(t *testing.T) {
 }
 
 // One retry timer waits for a refused journal, and Close leaves none running:
-// the engine arms no other timer before a write, so the one pending after a
-// refused Start is the retry's.
+// a refused journal has no work scheduler and takes no write, so the one timer
+// pending after a refused Start is the retry's.
 func TestOneRetryTimerWaitsForARefusedJournal(t *testing.T) {
 	s := newStarter(t, withOpens(unsuitable()))
 
@@ -529,20 +529,6 @@ func TestOneRetryTimerWaitsForARefusedJournal(t *testing.T) {
 
 	if err := s.e.Close(t.Context()); err != nil {
 		t.Fatalf("Close = %v", err)
-	}
-}
-
-// A Start that opens the journal arms no timer: what a refused Start leaves
-// pending is the retry's.
-func TestAStartThatOpensTheJournalArmsNoTimer(t *testing.T) {
-	s := newStarter(t)
-
-	if err := s.start(t); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := s.clock.Pending(); got != 0 {
-		t.Errorf("%d timers pending after a Start that opened the journal, want none", got)
 	}
 }
 

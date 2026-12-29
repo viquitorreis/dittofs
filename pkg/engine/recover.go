@@ -625,6 +625,11 @@ func (e *Engine) attached(dir string, p placement, o opened, held []heldShare, u
 	// lock: once published, Bind may write the map they read.
 	e.logRefused(&o)
 
+	var (
+		q       *journalQueue
+		claimed bool
+	)
+
 	e.mu.Lock()
 
 	closed := e.closed.Load()
@@ -634,6 +639,11 @@ func (e *Engine) attached(dir string, p placement, o opened, held []heldShare, u
 				b.gc = e.groupCommitFor(b.j, b.vl.open)
 			}
 		}
+
+		// Claimed before the publish, so no Bind that follows it starts the
+		// scheduler before these shares are in.
+		q = e.queueOf(o.journal.j)
+		claimed = q.claim()
 
 		e.publishOpened(&o)
 
@@ -664,6 +674,7 @@ func (e *Engine) attached(dir string, p placement, o opened, held []heldShare, u
 		_ = u.unwind(errClosed)
 	} else {
 		e.logHeld(dir, held)
+		e.addShares(q, claimed, o.table)
 	}
 
 	return true

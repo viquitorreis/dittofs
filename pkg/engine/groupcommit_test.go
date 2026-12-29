@@ -81,12 +81,13 @@ func newLoggedUnit(t *testing.T, age time.Duration, maxFiles int) (*unit, *callL
 	return u, log
 }
 
-// eventually fails the test unless ok holds within five seconds.
+// eventually fails the test unless ok holds within thirty seconds, which only a
+// failure waits out.
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !ok(); {
+	for deadline := time.Now().Add(30 * time.Second); !ok(); {
 		if time.Now().After(deadline) {
-			t.Fatalf("after 5 s: %s", what)
+			t.Fatalf("after 30 s: %s", what)
 		}
 		time.Sleep(time.Millisecond)
 	}

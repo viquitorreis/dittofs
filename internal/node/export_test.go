@@ -18,6 +18,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/adapter"
 	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/health"
+	"github.com/cubbit/dittofs/pkg/health/monitor"
 	"github.com/cubbit/dittofs/pkg/identity"
 	"github.com/cubbit/dittofs/pkg/keyprovider"
 	"github.com/cubbit/dittofs/pkg/metadata"
@@ -120,6 +121,11 @@ func (n *Node) StopIdentity(ctx context.Context) error { return n.identity.Stop(
 
 // Engine is the engine the node built.
 func (n *Node) Engine() *engine.Engine { return n.engine }
+
+// Watchdog is the watchdog the node's liveness probe reads.
+func (n *Node) Watchdog() *monitor.Watchdog {
+	return n.watchdog
+}
 
 // OpenState is the open state the node built.
 func (n *Node) OpenState() *openstate.Table { return n.open }

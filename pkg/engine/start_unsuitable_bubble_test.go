@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,6 +114,44 @@ func TestCloseStopsTheRetryOfAnUnsuitableJournal(t *testing.T) {
 
 		if got := b.e.Stats().Shares[s.ID].Refused; got == nil {
 			t.Error("the share is attached after Close: the retry opened the journal")
+		}
+	})
+}
+
+// A Start that opens the journal leaves no retry behind: the minute that
+// follows, past two retries, opens nothing.
+func TestAStartThatOpensTheJournalOpensItOnce(t *testing.T) {
+	fs, _ := bubbleFS(t)
+	s := bubbleShare(t, fs)
+
+	synctest.Test(t, func(t *testing.T) {
+		b := buildBubble(t, fs, nil)
+
+		var opens atomic.Int64
+
+		b.openFn = func(context.Context) (engine.Journal, error) {
+			opens.Add(1)
+
+			return b.rec, nil
+		}
+
+		if err := b.e.Start(context.Background(), []engine.Share{s}); err != nil {
+			t.Fatalf("Start = %v, want nil", err)
+		}
+
+		for range 3 {
+			synctest.Wait()
+			b.clock.Advance(retryEvery)
+		}
+
+		synctest.Wait()
+
+		if got := opens.Load(); got != 1 {
+			t.Errorf("the journal was opened %d times, want once, by Start", got)
+		}
+
+		if err := b.e.Close(context.Background()); err != nil {
+			t.Errorf("Close = %v", err)
 		}
 	})
 }

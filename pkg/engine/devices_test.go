@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/metadata/metadatatest"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
+	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
 // deviceBound is the bound of each call of a two-device row.
@@ -25,9 +27,12 @@ const deviceBound = 30 * time.Second
 // twoDevices is the fixture over two devices, its second share bound on the
 // second, with a file written in each share; it answers the second device
 // and the two files.
-func twoDevices(t *testing.T) (f *enginetest.Fixture, second string, a, b entity.FileID) {
+func twoDevices(
+	t *testing.T,
+	opts ...enginetest.Option,
+) (f *enginetest.Fixture, second string, a, b entity.FileID) {
 	t.Helper()
-	f = enginetest.New(t, enginetest.WithDevices(2))
+	f = enginetest.New(t, append(opts, enginetest.WithDevices(2))...)
 	second = f.DeviceOf(f.Second.ID)
 	if second == f.Dir {
 		t.Fatalf("the second share's device is %q, the first's", second)
@@ -239,6 +244,101 @@ func TestARefusedSecondDeviceRetriesItsOwnJournal(t *testing.T) {
 	}
 	readBack(t, f, f.Second.ID, b, []byte("second device"))
 	readBack(t, f, f.Share.ID, a, []byte("first device"))
+}
+
+// RFC 8 §6.1: each device's journal has a work scheduler of its own, which
+// holds the shares of that journal alone. A run that outlives Close keeps its
+// own scheduler's loop watched, so liveness fails and names that device only.
+func TestEachDeviceHasItsOwnScheduler(t *testing.T) {
+	// An open after a restart reads the segment's empty tail to its end, which
+	// at the format's cap is slow under the race detector.
+	f, second, _, _ := twoDevices(t, enginetest.WithSegmentCap(1<<20))
+	first := f.Dir
+
+	// The first journal is opened on the retry, so the hook is there when its
+	// share's dirty file is handed to a run.
+	f.RestartAfter(func() {
+		f.RefuseOpens(true)
+	})
+	t.Cleanup(func() {
+		f.RefuseOpens(false)
+	})
+
+	g := newGate(t)
+
+	var reached sync.Once
+
+	f.E.OnWorkRun(func(_ context.Context, _ string, items []workqueue.Item) {
+		if engine.ShardOf(items[0].Key.Tenant) == f.Share.Shard {
+			reached.Do(func() {
+				close(g.entered)
+			})
+			<-g.release
+		}
+	})
+
+	refused := len(f.JournalOpenTimes())
+	f.RefuseOpens(false)
+
+	// The clock moves only until the retry begins, not while it opens.
+	eventually(t, "the first device's open is retried", func() bool {
+		if len(f.JournalOpenTimes()) > refused {
+			return true
+		}
+
+		f.Clock.Advance(retryEvery)
+
+		return false
+	})
+	eventually(t, "the first device's file is handed to a run", func() bool {
+		select {
+		case <-g.entered:
+			return true
+		default:
+			return false
+		}
+	})
+
+	for dir, want := range map[string]engine.Share{
+		first:  f.Share,
+		second: f.Second,
+	} {
+		sources := f.E.Stats().Journals[dir].Work
+		if len(sources) != 2 {
+			t.Errorf("device %s's work names the sources %v, want both", dir, sources)
+		}
+
+		for source, work := range sources {
+			if _, in := work[want.Shard]; !in || len(work) != 1 {
+				t.Errorf("device %s's %s work holds shards %v, want only %v",
+					dir, source, work, want.Shard)
+			}
+		}
+	}
+
+	// A Close may end at an earlier step on a slow machine: each later one
+	// goes on from there.
+	eventually(t, "Close gives up on the held run", func() bool {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		err := f.E.Close(ctx)
+
+		return err != nil && strings.Contains(err.Error(), "the work queue")
+	})
+
+	f.Clock.Advance(2 * time.Minute)
+
+	// The other loop is closed, or reports once its timer fires.
+	eventually(t, "liveness fails for the first device's loop alone", func() bool {
+		err := f.Liveness()
+
+		return err != nil &&
+			strings.Contains(err.Error(), "engine.sched."+first) &&
+			!strings.Contains(err.Error(), "engine.sched."+second)
+	})
+
+	g.open()
 }
 
 // unmatchedRaised reports whether Stats raises share_journal_unmatched for

@@ -16,6 +16,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/syncer"
+	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
 // SetFlowForTest opens carved reads of share s on flow f, as offload's attach
@@ -799,6 +800,7 @@ func (e *Engine) HoldRemovalLoop(j Journal) (run func()) {
 	}
 	g.ctx, g.cancel = context.WithCancel(withRetryingOwner(context.Background()))
 	g.removals = newRemovalLoop(e)
+	g.queue = newJournalQueue(e, "held")
 
 	if e.gcs == nil {
 		e.gcs = map[Journal]*groupCommit{}
@@ -839,9 +841,51 @@ func (e *Engine) CloseGroupCommits() {
 	e.gcMu.Unlock()
 
 	for _, g := range gs {
+		g.queue.stop(nil)
 		g.halt(nil)
 		g.removals.halt(nil)
+
+		// A stopped group commit has no scheduler to add a share to.
+		e.gcMu.Lock()
+		g.queue = nil
+		e.gcMu.Unlock()
 	}
+}
+
+// TenantOf is shard s as its journal's scheduler knows it.
+func TenantOf(s entity.ShardID) workqueue.TenantID {
+	return tenantOf(s)
+}
+
+// ShardOf is the shard TenantOf made t from.
+func ShardOf(t workqueue.TenantID) entity.ShardID {
+	return shardOf(t)
+}
+
+// OnWorkTenant sets f to run before each SetTenant of a work queue, with its
+// ctx, its source's name and what it sends. An error f returns is answered in
+// the SetTenant's place.
+func (e *Engine) OnWorkTenant(
+	f func(ctx context.Context, source string, shard entity.ShardID, t workqueue.Tenant) error,
+) {
+	e.work.tenant.Store(&f)
+}
+
+// OnWorkRebuild sets f to run as the offload source begins a shard's Rebuild.
+func (e *Engine) OnWorkRebuild(f func(shard entity.ShardID)) {
+	e.work.rebuild.Store(&f)
+}
+
+// OnWorkRun sets f to run in each Run of a work queue, with its source's name
+// and the items it was handed.
+func (e *Engine) OnWorkRun(f func(ctx context.Context, source string, items []workqueue.Item)) {
+	e.work.run.Store(&f)
+}
+
+// OnWorkDropped sets f to run once a Drop cancelled its share's work, before
+// the share's handle is closed.
+func (e *Engine) OnWorkDropped(f func(shard entity.ShardID)) {
+	e.work.dropped.Store(&f)
 }
 
 // HoldGuard marks file f's entry guarded for good, as a removal whose phase 1
