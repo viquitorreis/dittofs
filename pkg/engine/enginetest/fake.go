@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/journal"
@@ -1248,6 +1250,38 @@ func (h *FakeHandle) Files() iter.Seq[journal.FileID] {
 	}
 	h.j.mu.Unlock()
 	return slices.Values(ids)
+}
+
+// DirtyFiles yields the share's files holding a piece whose offloaded bit is
+// unset, each with the mtime of its oldest such write: the fake reads no
+// clock, and the engine hands a write its clock's time as the mtime, where the
+// journal keeps its own clock's time at the write, one for all the writes of a
+// short span.
+//
+// ponytail: the fake keeps only a file's newest bytes, so a file overwritten
+// whole shows the overwrite's time at once, where the journal shows the first
+// write's until a sync. Keep superseded pieces when a test needs that time.
+func (h *FakeHandle) DirtyFiles() iter.Seq2[journal.FileID, time.Time] {
+	h.j.mu.Lock()
+	defer h.j.mu.Unlock()
+
+	dirty := map[journal.FileID]time.Time{}
+
+	for id, f := range h.j.files {
+		if f.tag != h.tag {
+			continue
+		}
+
+		for _, p := range f.pieces {
+			at := time.Unix(0, p.mtime)
+
+			if oldest, ok := dirty[id]; !p.offloaded && (!ok || at.Before(oldest)) {
+				dirty[id] = at
+			}
+		}
+	}
+
+	return maps.All(dirty)
 }
 
 // Unsynced answers a file of the handle's share that a failed window left

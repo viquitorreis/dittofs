@@ -155,6 +155,11 @@ type Handle interface {
 	Since(ctx context.Context, id journal.FileID, from journal.Version) iter.Seq2[journal.Change, error]
 	Settle(id journal.FileID, v journal.Version)
 	Files() iter.Seq[journal.FileID]
+	// DirtyFiles yields each of the share's files with a byte whose offloaded
+	// bit is unset, and when its oldest one was written, up to a second early,
+	// or the zero time when that is not known, as after a rebuild. It reads a
+	// list in memory, copied at the call.
+	DirtyFiles() iter.Seq2[journal.FileID, time.Time]
 	// Extents returns the extents of file id the journal holds, in offset
 	// order.
 	Extents(id journal.FileID) ([]journal.Extent, error)
