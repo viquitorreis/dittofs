@@ -16,6 +16,7 @@ import (
 	"github.com/cubbit/dittofs/internal/node/content"
 	"github.com/cubbit/dittofs/internal/prof"
 	"github.com/cubbit/dittofs/pkg/engine"
+	"github.com/cubbit/dittofs/pkg/health/monitor"
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/journal/journaltest"
 	"github.com/cubbit/dittofs/pkg/journal/journaltest/kit"
@@ -1421,6 +1422,7 @@ func (f *Fixture) startOrErr() error {
 		JournalPerDevice: f.perDevice,
 		Store:            f.FS.Store,
 		Clock:            f.Clock,
+		Watch:            monitor.NewWatchdog(f.Clock),
 		Logger:           f.logger,
 		Journal:          append(f.journalOptions(), journal.WithSettings(f.settings)),
 	})

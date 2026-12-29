@@ -209,6 +209,7 @@ func New(d Deps) (*Engine, error) {
 		{"Lifecycle", d.Lifecycle == nil},
 		{"Holds", d.Holds == nil},
 		{"Clock", d.Clock == nil},
+		{"Watch", d.Watch == nil},
 		{"Logger", d.Logger == nil},
 		{"Tracer", d.Tracer == nil},
 	} {

@@ -207,6 +207,7 @@ func buildBubble(
 		Lifecycle: fs.Store.Lifecycle(),
 		Holds:     noHolds{},
 		Clock:     b.clock,
+		Watch:     enginetest.Watch(b.clock),
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
 			return ctx, func(error) {

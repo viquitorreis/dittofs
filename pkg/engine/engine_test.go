@@ -35,7 +35,10 @@ func fullDeps() Deps {
 		Lifecycle: lifecycle{},
 		Holds:     holds{},
 		Clock:     clock{},
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Watch: func(string) Loop {
+			return nil
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
 			return ctx, nil
 		},

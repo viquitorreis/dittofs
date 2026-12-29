@@ -1,6 +1,19 @@
 package enginetest
 
-import "github.com/cubbit/dittofs/pkg/metadata/entity"
+import (
+	"github.com/cubbit/dittofs/pkg/engine"
+	"github.com/cubbit/dittofs/pkg/health/monitor"
+	"github.com/cubbit/dittofs/pkg/metadata/entity"
+)
+
+// Watch is an engine.Deps.Watch over a watchdog of its own on clock, for a
+// test that composes an engine and never asks for its liveness.
+func Watch(clock monitor.Clock) func(loop string) engine.Loop {
+	w := monitor.NewWatchdog(clock)
+	return func(loop string) engine.Loop {
+		return w.Loop(loop)
+	}
+}
 
 // BlockNextRun makes the next Run the engine's work scheduler dispatches for
 // source's items of shard ignore its ctx and block until release is called,

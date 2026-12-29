@@ -94,6 +94,7 @@ func NewUnit(t *testing.T, o UnitOptions) *Unit {
 		Content:   u.FS.Store.Content().WithLogger(logger),
 		Lifecycle: u.FS.Store.Lifecycle().WithLogger(logger), // as content composes it
 		Clock:     u.Clock,
+		Watch:     Watch(u.Clock),
 		Logger:    logger,
 		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
 			return ctx, func(error) {}

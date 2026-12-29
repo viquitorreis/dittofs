@@ -19,6 +19,7 @@ import (
 	"github.com/cubbit/dittofs/internal/prof"
 	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/engine/enginetest"
+	"github.com/cubbit/dittofs/pkg/health/monitor"
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/journal/journaltest"
 	"github.com/cubbit/dittofs/pkg/journal/journaltest/kit"
@@ -115,6 +116,7 @@ func composedWith(t *testing.T, tr trace.Tracer) wiring {
 		Devices: []string{dir},
 		Store:   fs.Store,
 		Clock:   sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		Watch:   monitor.NewWatchdog(sim.NewTestClock(time.Time{})),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Journal: opts,
 		Tracer:  tr,
@@ -509,6 +511,7 @@ func TestComposeOpensTheJournalWithItsMarks(t *testing.T) {
 			})
 			_, d, err := content.Compose(content.Params{
 				Node: node, Devices: []string{dir}, Store: fs.Store, Clock: clock,
+				Watch:   monitor.NewWatchdog(clock),
 				Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 				Journal: []journal.Option{journaltest.SuitableMount(), journal.WithStorage(seam.FS()), journal.WithSettings(settings)},
 			})
@@ -568,6 +571,7 @@ func TestComposeLogsASkippedMarkToTheEnginesLogger(t *testing.T) {
 	_, d, err := content.Compose(content.Params{
 		Node: node, Store: fs.Store,
 		Clock:  sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		Watch:  monitor.NewWatchdog(sim.NewTestClock(time.Time{})),
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 	if err != nil {
@@ -599,6 +603,7 @@ func TestComposeLogsALostCarryToTheEnginesLogger(t *testing.T) {
 	_, d, err := content.Compose(content.Params{
 		Node: node, Store: fs.Store,
 		Clock:  sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		Watch:  monitor.NewWatchdog(sim.NewTestClock(time.Time{})),
 		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 	})
 	if err != nil {
@@ -674,5 +679,28 @@ func flipRecord(t *testing.T, seam *kit.Seam, p []byte) {
 	}
 	if !flipped {
 		t.Fatal("no journal file holds the record")
+	}
+}
+
+// Compose refuses a missing watchdog by name: the engine it feeds would be
+// handed a Watch over none, and panic at the first share it serves.
+func TestComposeRefusesAMissingWatchdog(t *testing.T) {
+	fs := metadatatest.NewFS(t, func(tb testing.TB) kv.KV {
+		db, err := badgerkv.Open(badgerkv.Options{})
+		if err != nil {
+			tb.Fatal(err)
+		}
+		tb.Cleanup(func() { _ = db.Close() })
+		return db
+	})
+
+	_, _, err := content.Compose(content.Params{
+		Node:   node,
+		Store:  fs.Store,
+		Clock:  sim.NewTestClock(time.Time{}),
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	if err == nil || !strings.Contains(err.Error(), "Params.Watch ") {
+		t.Fatalf("Compose with no watchdog = %v, want Params.Watch refused", err)
 	}
 }

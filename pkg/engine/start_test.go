@@ -203,6 +203,7 @@ func newStarter(t *testing.T, opts ...starterOption) *starter {
 		Lifecycle: s.lc,
 		Holds:     noHolds{},
 		Clock:     s.clock,
+		Watch:     enginetest.Watch(s.clock),
 		Logger:    slog.New(s.logs),
 		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
 			return ctx, func(error) {

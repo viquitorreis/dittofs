@@ -331,11 +331,14 @@ func build(cfg Config, in seams) (_ *Node, err error) {
 			return nil, fmt.Errorf("node: the protocol key: %w", err)
 		}
 	}
+
+	n.watchdog = monitor.NewWatchdog(cfg.Clock)
 	open, deps, err := content.Compose(content.Params{
 		Node:            cfg.Bootstrap.Node.ID,
 		Devices:         journalPaths(cfg.Bootstrap.Journals),
 		Store:           n.meta,
 		Clock:           cfg.Clock,
+		Watch:           n.watchdog,
 		Logger:          cfg.Logger,
 		Tracer:          cfg.Tracer,
 		Journal:         cfg.Journal,
@@ -430,7 +433,6 @@ func build(cfg Config, in seams) (_ *Node, err error) {
 	steps[string(apiv1.OpReloadProvisioning)] = stepRow{run: n.reloadStep, progress: reloadProgress}
 	steps[string(apiv1.OpRemapIDs)] = stepRow{run: n.identity.RemapIDsStep, progress: n.identity.RemapIDsProgress}
 	n.runner = newRunner(n.meta.ControlPlane(), cfg.Clock, cfg.Bootstrap.Node.ID, cfg.Logger, steps)
-	n.watchdog = monitor.NewWatchdog(cfg.Clock)
 	n.sidecars = sidecar.New(rpcbind.New(cfg.Bootstrap.Sidecars.RPCBind.Socket))
 	inst, err := n.meta.Installation(context.Background())
 	if err != nil {
