@@ -237,7 +237,18 @@ func (b Blocks) Deleted(ctx context.Context, names []entity.BlockName) error {
 
 // Prune removes deleted blocks whose objects are gone, with every chunk
 // record that still names them. A chunk record another block owns is not
-// touched: only the block's own records go.
+// touched: only the block's own records go. The namespace's census loses the
+// block's encodings in the same transaction, which reads no counter.
+//
+// Nothing here bounds the names one call takes: the caller keeps them within
+// the key budget, a block costing its two records, its census delta and a
+// record per chunk it carries.
+//
+// decision: a pruned block is taken off the census even if a build older
+// than the census created it, which nothing counted then, so its total ends
+// below zero and Census reports it. No release has created a store. Count the
+// blocks a store already holds when it opens, if a released build can have
+// written a block with encodings before the census.
 func (b Blocks) Prune(ctx context.Context, names []entity.BlockName) error {
 	return b.s.kv.Update(ctx, func(tx kv.Txn) error {
 		for _, name := range names {
@@ -255,6 +266,9 @@ func (b Blocks) Prune(ctx context.Context, names []entity.BlockName) error {
 			if readTime(r).IsZero() {
 				return fmt.Errorf("metadata: block %s's object is not deleted yet", name)
 			}
+
+			tx.Freeing()
+
 			bv, err := tx.Get(blockKey(b.ns, name))
 			if err != nil {
 				return err
@@ -287,6 +301,10 @@ func (b Blocks) Prune(ctx context.Context, names []entity.BlockName) error {
 			if err := tx.Delete(blockKey(b.ns, name)); err != nil {
 				return err
 			}
+
+			if err := countEncodings(tx, b.ns, blk.Encodings, true); err != nil {
+				return err
+			}
 		}
 		return nil
 	})
@@ -311,7 +329,8 @@ func (b Blocks) Abandon(ctx context.Context, names []entity.BlockName) error {
 			if err := tx.Set(retiredKey(b.ns, blk.NotBefore, name), encodeEmpty()); err != nil {
 				return err
 			}
-			if err := tx.Set(blockKey(b.ns, name), encodeBlock(blk)); err != nil {
+
+			if err := newBlockRecord(tx, b.ns, blk); err != nil {
 				return err
 			}
 		}

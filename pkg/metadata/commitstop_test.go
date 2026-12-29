@@ -153,7 +153,7 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 		}
 	}
 
-	const k = 18 // a block and three files of one new ref each: 3 + 3 × (1 + 4)
+	const k = 19 // a block and three files of one new ref each: 4 + 3 × (1 + 4)
 	f, counts := at(k)
 	b := f.s.Content().Budget()
 	if plan := b.Block + 3*(b.File+b.NewRef); plan != k {
@@ -283,13 +283,13 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 
 	// Two refs of one file cut one existing ref E, whose rest two removals
 	// split: the second ref meets three pieces the first cut left, each a
-	// ref to delete. The commit writes 32 keys and is charged 34, so it
-	// stops at K 33 and applies at K 34. The refs come out of offset order,
+	// ref to delete. The commit writes 32 keys and is charged 35, so it
+	// stops at K 34 and applies at K 35. The refs come out of offset order,
 	// and are charged in the order the commit applies them.
 	for _, tc := range []struct {
 		k       int
 		applied bool
-	}{{33, false}, {34, true}} {
+	}{{34, false}, {35, true}} {
 		g, gc := at(tc.k)
 		fe, ce, ca, cb := g.file(mib), chunk(70), chunk(71), chunk(72)
 		g.commit(fe, carry(ce), ref(0, 100, ce, 1, 1))
@@ -308,12 +308,12 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 	// outside it, and drops E's chunk to zero: E's block retires, its
 	// record and GC index key, which the first cut's charge left no room
 	// for. Both carried chunks are adopted, so every other charge is
-	// spent. The commit writes 29 keys and is charged 30, so it stops at
-	// K 29 and applies at K 30.
+	// spent. The commit writes 29 keys and is charged 31, so it stops at
+	// K 30 and applies at K 31.
 	for _, tc := range []struct {
 		k       int
 		applied bool
-	}{{29, false}, {30, true}} {
+	}{{30, false}, {31, true}} {
 		g, gc := at(tc.k)
 		ca, cb := chunk(81), chunk(83)
 		g.commit(g.file(mib), carry(chunk(80), ca), ref(0, mib, chunk(80), 1, 1)) // A's record names a live block, with no count
@@ -357,10 +357,10 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 		// the same without it), are count cuts keeping nothing, each
 		// charged its ref, reverse key, chunk record and a retirement of
 		// the one block they share. The
-		// block 3, the fence 1, the new ref 4 and count cuts of 5 make k. At
-		// Badger's K of 214 that is 31 refs and 163 keys, where Replaced, 7 a
-		// cut, would charge 225 and leave the file out on every pass; at
-		// FoundationDB's 72, 12 refs and 68 keys, against 92.
+		// block 4, the fence 1, the new ref 4 and count cuts of 5 make k. At
+		// Badger's K of 214 that is 31 refs and 164 keys, where Replaced, 7 a
+		// cut, would charge 226 and leave the file out on every pass; at
+		// FoundationDB's 72, 12 refs and 69 keys, against 93.
 		{"small refs under one overwrite", b.Block + b.File + b.NewRef + count*cutKeys, entity.ExtentOf(0, int64(count)*small), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
 			fe, n := g.file(mib), chunk(130) // hashes past every other row's
 			var hs []entity.ChunkHash
@@ -374,10 +374,10 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 			return fe, carry(n), []FileCommit{g.fc(fe, ref(0, int64(count)*small, n, 5, 5))}
 		}},
 		// A ref already committed is not cut: it is charged the one more
-		// piece the new ref may split into, 2 keys. The block 3, the fence 1,
-		// and two new refs of 4, each with its 2, make 3 + 1 + 2×6 = 16; each
+		// piece the new ref may split into, 2 keys. The block 4, the fence 1,
+		// and two new refs of 4, each with its 2, make 4 + 1 + 2×6 = 17; each
 		// carried chunk's record is counted in its ref.
-		{"a replayed commit", 16, entity.ExtentOf(0, mib), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
+		{"a replayed commit", 17, entity.ExtentOf(0, mib), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
 			fe, a, b := g.file(mib), chunk(94), chunk(95)
 			refs := []entity.ChunkRef{ref(0, mib/2, a, 1, 1), ref(mib/2, mib/2, b, 1, 1)}
 			g.commit(fe, carry(a, b), refs...)
@@ -385,9 +385,9 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 		}},
 		// The first cut of a ref deletes that one ref, whatever removals hide
 		// inside it: its ref and reverse key, the chunk record and its block
-		// retired, 5 keys, not one delete per visible run. The block 3, four
-		// fences, the new ref 4 and the cut make 16.
-		{"a cut of a ref with holes", 16, entity.ExtentOf(0, 100), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
+		// retired, 5 keys, not one delete per visible run. The block 4, four
+		// fences, the new ref 4 and the cut make 17.
+		{"a cut of a ref with holes", 17, entity.ExtentOf(0, 100), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
 			fe, ce, n := g.file(mib), chunk(96), chunk(97)
 			g.commit(fe, carry(ce), ref(0, 100, ce, 1, 1))
 			holes(g, fe, 2, entity.ExtentOf(10, 15), entity.ExtentOf(20, 25), entity.ExtentOf(30, 35))
@@ -396,10 +396,10 @@ func runCommitStopsAtK(t *testing.T, open func(testing.TB) kv.KV) {
 		// A released file is charged nothing and takes no refund, so the
 		// chunk only it names is charged with the block, which is born dead.
 		// The live file's ref resurrects a retired block, its GC index key
-		// deleted. The block 3, that chunk's record 1, six fences, and the
-		// live file's fence 1, new ref 4 and GC index key 1 make 16: a
-		// released file taking the refund would apply at 15 and write 16.
-		{"a released file beside a resurrecting ref", 16, entity.ExtentOf(0, mib), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
+		// deleted. The block 4, that chunk's record 1, six fences, and the
+		// live file's fence 1, new ref 4 and GC index key 1 make 17: a
+		// released file taking the refund would apply at 16.
+		{"a released file beside a resurrecting ref", 17, entity.ExtentOf(0, mib), func(g *cfix) (entity.FileID, []ChunkAt, []FileCommit) {
 			fu, u := g.file(mib), chunk(98)
 			ub, _ := g.commit(fu, carry(u), ref(0, mib, u, 1, 1))
 			if _, err := g.s.Content().Commit(ctx, BlockCommit{Namespace: g.ns, Files: []FileCommit{g.fc(fu, zeroRef(0, mib, 2))}}); err != nil {

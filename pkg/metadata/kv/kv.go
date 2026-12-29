@@ -110,7 +110,9 @@ type Txn interface {
 	// that removal touches. A transaction marks itself once it knows it frees
 	// space, so a rename marks itself only when it removes a target. One that
 	// settles whether an earlier commit landed, until which a file can't be
-	// removed, marks itself too. A backend
+	// removed, marks itself too. So does one that prunes deleted blocks: it
+	// writes one bounded record for each, every other key a delete, and its
+	// caller keeps the blocks within the key budget. A backend
 	// that refuses writes below a free-space floor may let a marked commit
 	// past that floor; any other backend ignores the mark.
 	Freeing()

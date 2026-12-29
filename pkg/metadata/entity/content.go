@@ -320,7 +320,8 @@ type Budget struct {
 	// key for each further piece it leaves.
 	Replaced int
 	// Block is a block commit's own: the intent's delete, the block record,
-	// and its GC index key when it is born retired.
+	// its GC index key when it is born retired, and the census delta of its
+	// encodings when it has any.
 	Block int
 	File  int // each file in the commit: its offload fence
 }

@@ -56,8 +56,10 @@ func isV1Key(k []byte) bool {
 // decision: format 1 is not frozen yet. No release has created a store, so
 // new record kinds join it and the control-plane and namespace codecs change
 // in place at version 1, with no reader to break: a development store written
-// before such a change stops decoding and is made again. The first release that creates a store
-// freezes it: from then on a new record kind or codec version raises the
+// before such a change stops decoding and is made again. One written before
+// the census of encodings still decodes, and is made again too: its blocks
+// were never counted, so its census is too low. The first release that creates a store
+// freezes it, census included: from then on a new record kind or codec version raises the
 // format, and the codecs' golden vectors fail any change that does not.
 const (
 	MinFormat = 1

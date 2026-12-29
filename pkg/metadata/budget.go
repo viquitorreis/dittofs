@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -49,10 +50,13 @@ const (
 	retireKeys     = 1 + gcIndexKeys                 // a block retired: its record and its GC index key
 	chunkKeys      = 1                               // a chunk record
 	intentKeys     = 1                               // the put intent's delete
+	censusKeys     = 1                               // the census delta of a new block's encodings
 	budgetNewRef   = refKeys + 2*chunkKeys           // the ref, its reverse key, its chunk record written twice
 	budgetReplaced = refKeys + chunkKeys + 2*refKeys // the ref and reverse key deleted, the chunk record, two pieces and theirs
-	budgetBlock    = intentKeys + retireKeys         // the intent's delete, the block record, its GC index key
 	budgetFile     = 1                               // the offload fence
+	// The intent's delete, the block record, its GC index key and its census
+	// delta.
+	budgetBlock = intentKeys + retireKeys + censusKeys
 	// A cut keeping no piece retires its chunk's block instead: it must stay
 	// within Replaced, which the engine plans each replaced ref at.
 	_ = uint(budgetReplaced - (chunkKeys + refKeys + retireKeys))
@@ -121,18 +125,29 @@ func worstCosts() (perKey, fixed []cost, reads int) {
 		big   = int64(math.MaxInt64)
 		v     = entity.VersionOf(math.MaxUint64)
 	)
-	// decision: the worst block record carries no encodings. Commit bounds
-	// their materials at maxBlockMaterials, each a kind name and a key ID
-	// the transforms keep short, a few hundred bytes beside maxCarried
-	// carried chunks, and the slack of every cheaper key charged this cost
-	// holds them. The store bounds no Kind or ID length: count the worst
-	// encodings here, with such a bound, when a backend's value limit comes
-	// within a few hundred bytes of this record.
+	// decision: the worst block record carries no encodings. A new block
+	// names at most maxCensusEntries transforms and keys, each a kind and a
+	// key ID of bounded length, under 2 KiB for maxBlockMaterials keys beside
+	// maxCarried carried chunks, and the slack of every cheaper key charged
+	// this cost holds them. Count the worst encodings here when a backend's
+	// value limit comes within a few KiB of this record.
 	carried := make([]entity.Carried, maxCarried)
 	block := entity.Block{State: entity.BlockRetired, NotBefore: time.Unix(1<<40, 0), DeadAt: time.Unix(1<<40, 0),
 		Live: big, Dead: big, Size: big, Carried: carried}
 	ref := entity.ChunkRef{Length: big, Skip: big, Oldest: v, Newest: v, Born: math.MaxUint64, NSGen: math.MaxUint32}
+	// IDs of 0x00 bytes, each escaped to two in a key, make the longest total.
+	entry := censusEntry{
+		material: entity.MaterialRef{
+			Kind: string(make([]byte, maxMaterialKind)),
+			ID:   string(make([]byte, maxMaterialID)),
+		},
+	}
+	delta := censusDelta{
+		entries: slices.Repeat([]censusEntry{entry}, maxCensusEntries),
+	}
 	perKey = []cost{
+		keyCost(censusDeltaKey(ns, [32]byte{}), encodeCensusDelta(delta)),
+		keyCost(censusTotalKey(ns, entry), encodeCensusTotal(big)),
 		keyCost(refKey(share, file, big), encodeRef(ref)),
 		keyCost(reverseKey(ns, h, share, file, big, math.MaxUint64), encodeEmpty()),
 		keyCost(chunkKey(ns, h), encodeChunk(chunkRecord{Chunk: entity.Chunk{Position: big, Length: big, Refcount: big}, Stamp: math.MaxUint64})),

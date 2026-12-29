@@ -735,6 +735,14 @@ func writeBlocks(tx kv.Txn, ns entity.NamespaceID, blocks map[entity.BlockName]*
 				return err
 			}
 		}
+
+		if !existed {
+			if err := newBlockRecord(tx, ns, *b); err != nil {
+				return err
+			}
+
+			continue
+		}
 		if err := tx.Set(blockKey(ns, name), encodeBlock(*b)); err != nil {
 			return err
 		}

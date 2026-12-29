@@ -351,7 +351,9 @@ func (s *Store) attempt(fn func(kv.Txn) error) error {
 	// neither the count of keys nor their removal tells it from a data commit.
 	// The mark is safe because what such a commit writes is bounded and small:
 	// the records of one name's removal or move, or of a content removal's
-	// phase 1 or one batch of its phase 2 within the key budget, each far
+	// phase 1 or one batch of its phase 2 within the key budget, or one census
+	// record of a few KiB for each deleted block a prune removes, whose caller
+	// keeps the blocks within the key budget, each far
 	// under Badger's value threshold, so it writes nothing to the value log and gives up only the
 	// room the floor keeps for the largest value, never the log's mapping or
 	// the margin. A rename marks itself only when it removes a target: one that
