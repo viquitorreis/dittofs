@@ -1371,8 +1371,9 @@ own, can write ([§4.1](#4.1%20What%20one%20commit%20records)): its fixed keys �
 chunk record, and the delete of the ref it replaces, at worst one it lands
 inside and splits, with the reverse keys, history moves ([§6.5](#6.5%20Who%20owns%20a%20ref)) and count
 changes that replacement requires ([§6](#6.%20Reference%20counting)); the per-block keys — the put
-intent's delete, the block record and its GC index key
-([RFC 9 §7.2](rfc-9-gc.md#7.2%20Every%20record%20GC%20stores%20names%20its%20reclamation)); and the per-file key, the offload fence `F_o(file)`. It also counts what
+intent's delete, the block record, its GC index key
+([RFC 9 §7.2](rfc-9-gc.md#7.2%20Every%20record%20GC%20stores%20names%20its%20reclamation)) and the census delta of its `encodings`
+([RFC 16 §4.2](rfc-16-metadata-store.md#4.2%20Keys%3A%20per-file%2C%20per-share%2C%20content-addressed)); and the per-file key, the offload fence `F_o(file)`. It also counts what
 the commit reads with conflict tracking, whose conflict ranges [RFC 16 §4.1](rfc-16-metadata-store.md#4.1%20One%20small%20interface%20per%20backend)
 charges to `TxnBytes`: `F_o(file)`, `Intent(name)`, `Node(primary)` and one key
 record per material the block's `encodings` name ([§5.4](#5.4%20Reads%20that%20gate%20a%20commit)). A zero-ref commit
@@ -1397,11 +1398,15 @@ it, an implementation **MUST** write no more than:
 
 The bound is per event, not a lifetime cap: compaction may move a chunk any
 number of times, each move one key, because relocation is what reclaims dead
-bytes and a lifetime cap would forbid it. A block adds at most 9 keys over its life, shared by the chunks it carries
-(about 16 at the 4 MiB default): its record created, retired, moved to
-`deleted` and pruned, its put intent deleted, and its GC index keys
-([RFC 9 §7.2](rfc-9-gc.md#7.2%20Every%20record%20GC%20stores%20names%20its%20reclamation)). Per-commit and per-file records — `F_o`, FileData, overwrite and
-version-index records — are written per commit, not per chunk, and are bounded
+bytes and a lifetime cap would forbid it. A block adds at most 13 keys over its life, 9 when it has no `encodings`,
+shared by the chunks it carries (about 16 at the 4 MiB default): its record
+created, retired, moved to `deleted` and pruned, its put intent deleted, its GC
+index keys ([RFC 9 §7.2](rfc-9-gc.md#7.2%20Every%20record%20GC%20stores%20names%20its%20reclamation)), and for its `encodings` two census
+deltas, one written at its creation and one at its prune, each deleted once when
+a census read folds it ([RFC 16 §4.2](rfc-16-metadata-store.md#4.2%20Keys%3A%20per-file%2C%20per-share%2C%20content-addressed)). The totals a fold writes are the
+census read's cost, not a block's: one key per transform and material that the
+transaction's deltas name, however many deltas it folds. Per-commit and per-file records (`F_o`, FileData, overwrite and
+version-index records) are written per commit, not per chunk, and are bounded
 above. At 2 PB without snapshots that is about 9×10¹⁰ keys written per full
 turnover of the store's chunks. A path that writes a key per chunk not listed
 here — a second index, a per-ref version entry — breaks the bound and fails
@@ -2813,6 +2818,17 @@ type MarksWrite struct {
     Journal JournalID
     Gen     OpenGen    // the open generation Lifecycle.SyncMarks wrote for the open whose marks these are
     Marks   []SyncMark // RFC 1 §3, one per append stream, each keyed by its Stream
+}
+
+// EncodingCount is one row of Census: how many block records of the namespace
+// name this transform, version and material. A block counts from its creation
+// until its prune, once per row its encodings name, so retired and deleted
+// blocks count too. A row absent is a count of zero, and rows have no order.
+type EncodingCount struct {
+    Transform uint16
+    Version   uint8
+    Material  MaterialRef // zero for a transform that takes none
+    Blocks    int64
 }
 
 // VersionRun is one run of Versions: the highest version metadata records over it.
