@@ -28,6 +28,8 @@ import (
 //     record, since its lookups then read none;
 //   - every durable open has exactly one entry in its share's durable-open
 //     index, in whichever shard, and every entry names an open;
+//   - each namespace's census, totals and unfolded deltas, equals what its
+//     block records' encodings name, entry by entry;
 //   - every entry names a file, every file's Nlink is the entries naming it,
 //     a directory's one entry is in its Parent, and a file with no entry is
 //     a share's root, a named stream its file links, or held by a pending
@@ -163,6 +165,9 @@ func (s *Store) Check(ctx context.Context) error {
 				live[ns][rec.Block]++
 			}
 		}
+
+		encodings := map[entity.NamespaceID]map[censusEntry]int64{}
+
 		for row, err := range r.Scan([]byte{keys.KindB}, nil) {
 			if err != nil {
 				return err
@@ -179,6 +184,18 @@ func (s *Store) Check(ctx context.Context) error {
 			if (blk.Live == 0) != (blk.State != entity.BlockLive) {
 				report("block %x in %x: live %d in state %v", name, ns, blk.Live, blk.State)
 			}
+
+			if encodings[ns] == nil {
+				encodings[ns] = map[censusEntry]int64{}
+			}
+
+			for _, e := range censusEntries(blk.Encodings) {
+				encodings[ns][e]++
+			}
+		}
+
+		if err := checkCensus(r, encodings, report); err != nil {
+			return err
 		}
 
 		for at := range holed {

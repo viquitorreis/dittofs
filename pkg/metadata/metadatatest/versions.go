@@ -43,7 +43,8 @@ func testExistenceVersions(t *testing.T, kvo Opener) {
 			refs = append(refs, entity.ChunkRef{Offset: off * mib, Length: mib, Chunk: h, Oldest: v(oldest), Newest: v(newest)})
 		}
 		must(f.t, errOf(f.s.Content().Commit(ctx, metadata.BlockCommit{Namespace: ns, Name: name, Size: int64(len(offs)) * mib,
-			Chunks: chunks, Files: []metadata.FileCommit{{Share: f.share.ID, File: file, Refs: refs}}})))
+			Encodings: testEncodings(),
+			Chunks:    chunks, Files: []metadata.FileCommit{{Share: f.share.ID, File: file, Refs: refs}}})))
 	}
 	// release unlinks the file and runs a release's phase 1 at ver.
 	release := func(f *fs, file entity.FileID, ver uint64) {

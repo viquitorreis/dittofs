@@ -245,6 +245,16 @@ type MaterialRef struct {
 	Fingerprint [32]byte
 }
 
+// EncodingCount is one census entry: the block records of a namespace whose
+// encodings name this transform, version and material, retired and deleted
+// ones included until pruned (RFC 5 §5.3).
+type EncodingCount struct {
+	Transform uint16
+	Version   uint8
+	Material  MaterialRef // zero for a transform that takes none
+	Blocks    int64
+}
+
 // Class is what metadata says of an offset below a file's size.
 type Class uint8
 

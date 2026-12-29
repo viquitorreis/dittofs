@@ -33,6 +33,7 @@ func Run(t *testing.T, open Opener) {
 		{"CommitRefusesRepeatedChunk", testCommitRefusesRepeatedChunk},
 		{"IntendAcceptsTheSameIntentAgain", testIntendAcceptsTheSameIntentAgain},
 		{"InspectRefs", testInspectRefs},
+		{"Census", testCensus},
 		{"ExistenceVersions", testExistenceVersions},
 		{"PrivilegedReadOnlyGrant", testPrivilegedReadOnlyGrant},
 		{"Times", testTimes},

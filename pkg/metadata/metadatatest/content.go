@@ -25,7 +25,8 @@ func testCommitRefusesRepeatedChunk(t *testing.T, kvo Opener) {
 	commit := func(second entity.ChunkHash) error {
 		v := entity.VersionOf(1)
 		_, err := f.s.Content().Commit(ctx, metadata.BlockCommit{Namespace: ns, Name: name, Size: 2 * mib,
-			Chunks: []metadata.ChunkAt{{Hash: a, Length: mib}, {Hash: second, Position: mib, Length: mib}},
+			Encodings: testEncodings(),
+			Chunks:    []metadata.ChunkAt{{Hash: a, Length: mib}, {Hash: second, Position: mib, Length: mib}},
 			Files: []metadata.FileCommit{{Share: f.share.ID, File: file.ID, Refs: []entity.ChunkRef{
 				{Length: mib, Chunk: a, Oldest: v, Newest: v},
 				{Offset: mib, Length: mib, Chunk: second, Oldest: v, Newest: v}}}}})
@@ -66,7 +67,8 @@ func testIntendAcceptsTheSameIntentAgain(t *testing.T, kvo Opener) {
 	a[31] = 1
 	v := entity.VersionOf(1)
 	commit := metadata.BlockCommit{Namespace: ns, Name: name, Size: mib,
-		Chunks: []metadata.ChunkAt{{Hash: a, Length: mib}},
+		Encodings: testEncodings(),
+		Chunks:    []metadata.ChunkAt{{Hash: a, Length: mib}},
 		Files: []metadata.FileCommit{{Share: f.share.ID, File: file.ID, Refs: []entity.ChunkRef{
 			{Length: mib, Chunk: a, Oldest: v, Newest: v}}}}}
 	if _, err := f.s.Content().Commit(ctx, commit); err != nil {
