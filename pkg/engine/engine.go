@@ -193,8 +193,8 @@ type Engine struct {
 	workTotals [workSources]int
 
 	// retrying is the retried opens of the journals refused as unsuitable,
-	// one per device (RFC 8 §2.5), and the salvage loop: the context Close
-	// cancels, and the group that joins them.
+	// one per device (RFC 8 §2.5), the salvage loop and each journal's removal
+	// rescan: the context Close cancels, and the group that joins them.
 	retrying struct {
 		ctx    context.Context
 		cancel context.CancelFunc

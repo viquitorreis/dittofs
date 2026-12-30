@@ -787,6 +787,29 @@ func TestTheOldestOfTheLostIsTheFirstSeen(t *testing.T) {
 	}
 }
 
+// A file listed when a rescan offers it, and refused, stays in the count of
+// removals pending, which had it. One not listed was counted when it was lost.
+func TestARescansRefusalCountsAFileThatWasListed(t *testing.T) {
+	q, b, f := newStored(t)
+	if err := q.sched.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []entity.FileID{f, entity.NewFileID()} {
+		q.removals.mu.Lock()
+		held := q.removals.offerFile(b, id, nil)
+		q.removals.mu.Unlock()
+
+		if held {
+			t.Fatal("the stopped queue took the file")
+		}
+	}
+
+	if got := q.removalFiguresOf()[b.share.ID].pending; got != 1 {
+		t.Errorf("%d removals pending, want the one of the file that was listed", got)
+	}
+}
+
 // A file refused by the queue while a run of it does its work leaves nothing
 // to post again: a mark kept past its list would crash the next look at the
 // refused files.

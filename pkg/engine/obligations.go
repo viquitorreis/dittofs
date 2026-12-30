@@ -189,12 +189,13 @@ func (l *removalLists) settled(list *removalList, o *obligation, a answer) {
 // go of a key as its run ends, so a file with work left is posted again; then
 // the lists refused for a share's full room are, for the room the run left.
 //
-// decision: nothing posts a refused file on a timer. It waits for a run of its
-// share to end or for the shares of the queue to change. A run that fails keeps
-// its place, so while files that only fail fill a share's room, a refused one
-// waits for one of them to go on, or for a restart: its guard stays held and
-// its caller waits to its own deadline. Post the refused files first when a
-// failed run ends if a share is ever found full of failing files.
+// decision: a refused file is not posted on a timer of its own. It waits for a
+// run of its share to end, for the shares of the queue to change or for the
+// next rescan, whichever is first. A run that fails keeps its place, so while
+// files that only fail fill the share's room, the refused one waits for one of
+// them to go on, or for a restart: its guard stays held and its caller waits to
+// its own deadline. Post the refused files first when a failed run ends if a
+// share is ever found full of failing files.
 func (l *removalLists) after(k workqueue.Key) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

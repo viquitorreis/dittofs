@@ -415,7 +415,7 @@ func (u *unit) guarded(files ...entity.FileID) int {
 }
 
 // A phase 1 retry the queue has no room for is not lost: only memory holds
-// it, so its file would stay guarded until a restart. It runs as soon as a run
+// it, so its file would stay guarded until a rescan. It runs as soon as a run
 // of the share ends and makes room, with no wait on the clock.
 func TestARetryTheQueueRefusedRunsWhenAnotherRunEnds(t *testing.T) {
 	x := &refusedRemove{}
@@ -451,7 +451,7 @@ func TestARetryTheQueueRefusedRunsWhenAnotherRunEnds(t *testing.T) {
 
 // Two phase 1 retries wait out their backoff when a new share halves the room
 // of theirs, so the queue lets go of one. That one runs once the other's run
-// ends, and not at the next restart.
+// ends, and not at the next rescan.
 func TestARetryEvictedByANewShareRunsWhenAnotherRunEnds(t *testing.T) {
 	x := &refusedRemove{}
 	u := limitedUnit(t, 2, onRemove(x.remove))

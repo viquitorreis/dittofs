@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,13 +42,12 @@ func condition(f *enginetest.Fixture, name string) bool {
 	return false
 }
 
-// pauseView is a store fault that holds the first view after it is armed,
-// before the view reads anything, until release. A view reaches the fault
-// with no key (kvtest.FaultKV's view, fault.go:196), so it cannot be scoped to
-// a file: armed with nothing else running, it holds a read's metadata step,
-// which the test checks. Every other call passes. A view from another
-// goroutine armed first would be held instead; nothing else runs on the still
-// clock between arm and the read, so none does.
+// pauseView is a store fault that holds the first view an engine Read makes
+// after it is armed, before the view reads anything, until release. A view
+// reaches the fault with no key (kvtest.FaultKV's view, fault.go:196), so it
+// cannot be scoped to a file: it is told by its caller instead, since the
+// removal rescan and the open state's sweep view the store on goroutines of
+// their own. Every other call passes.
 type pauseView struct {
 	once    sync.Once
 	mu      sync.Mutex
@@ -66,7 +66,7 @@ func newPauseView() *pauseView {
 func (p *pauseView) At(op string, key []byte) (time.Duration, int, error) {
 	p.mu.Lock()
 
-	if !p.armed || op != "view" {
+	if !p.armed || op != "view" || !inEngineRead() {
 		p.mu.Unlock()
 
 		return 0, 0, nil
@@ -78,6 +78,23 @@ func (p *pauseView) At(op string, key []byte) (time.Duration, int, error) {
 	<-p.release
 
 	return 0, 0, nil
+}
+
+// inEngineRead reports whether the calling goroutine is inside Engine.Read.
+func inEngineRead() bool {
+	pcs := make([]uintptr, 64)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "engine.(*Engine).Read") {
+			return true
+		}
+
+		if !more {
+			return false
+		}
+	}
 }
 
 // free lets the held view go; a second call does nothing.

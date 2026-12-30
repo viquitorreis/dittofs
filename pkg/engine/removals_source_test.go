@@ -339,29 +339,17 @@ func TestTheGaugesCountRemovalsTheQueueRefused(t *testing.T) {
 		t.Errorf("%d files listed past the source's total of %d", n, total)
 	}
 
-	// A refused file has no entry, so only its next removal runs it, and
-	// that run finishes both.
-	last := made[files-1]
-	ran := x.of(last)
-
+	// The store still holds the removals of the files refused, which have no
+	// entry, and the rescan finds them once the queue has room.
 	x.fail(false, made...)
-	u.clock.Advance(time.Minute)
-	u.idle(t)
+	u.until(t, "every removal done with no other one of its file", func() bool {
+		left := 0
+		for _, f := range made {
+			left += u.unpruned(t, f)
+		}
 
-	if got := x.of(last); got != ran {
-		t.Fatalf("a file with no entry ran %d times, want 0", got-ran)
-	}
-
-	if got := u.unpruned(t, last); got != 1 {
-		t.Fatalf("%d records of the refused removal in the store, want 1", got)
-	}
-
-	u.cut(t, last, 2)
-	u.idle(t)
-
-	if got := u.unpruned(t, last); got != 0 {
-		t.Errorf("%d removals of the file left after its next one ran, want 0", got)
-	}
+		return left == 0
+	})
 }
 
 // A share past its own part of the queue's total has its removals refused as
@@ -398,7 +386,7 @@ func TestARemovalPastItsSharesRoomIsCountedNotKept(t *testing.T) {
 }
 
 // A removal the queue had no room for at a start stays in the store, counted,
-// and the next start finishes it: nothing but its listing is lost.
+// and a start before any rescan finishes it: nothing but its listing is lost.
 func TestARestartFinishesTheRemovalsTheQueueRefused(t *testing.T) {
 	r := newRig(t, withRemovalTotal(1))
 	a := r.removalIn(t, r.one, "a", entity.VersionOf(2))
@@ -548,7 +536,7 @@ func TestABindFinishesTheRemovalsLeftInTheStore(t *testing.T) {
 }
 
 // A Bind that cannot list the share's removals refuses the share with that
-// error: bound, their space would never be given back until a restart.
+// error: bound, their space would wait for a rescan to find them.
 func TestAListingErrorRefusesTheBind(t *testing.T) {
 	r := newRig(t)
 	late := r.sibling(t, "late")

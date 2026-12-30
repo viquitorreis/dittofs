@@ -63,8 +63,13 @@ type workRig struct {
 }
 
 // workBubble runs f in a bubble over a store of n shares, its engine built and
-// not started.
-func workBubble(t *testing.T, n int, f func(t *testing.T, r *workRig)) {
+// not started. Each edit changes the engine's Deps before it is built.
+func workBubble(
+	t *testing.T,
+	n int,
+	f func(t *testing.T, r *workRig),
+	edits ...func(*engine.Deps),
+) {
 	t.Helper()
 
 	fs, _ := bubbleFS(t)
@@ -90,14 +95,14 @@ func workBubble(t *testing.T, n int, f func(t *testing.T, r *workRig)) {
 			logs:   newLogRecorder(),
 			shares: shares,
 		}
-		r.bubble = buildBubble(t, fs, nil, func(d *engine.Deps) {
+		r.bubble = buildBubble(t, fs, nil, append([]func(*engine.Deps){func(d *engine.Deps) {
 			r.dog = monitor.NewWatchdog(d.Clock)
 			d.Watch = func(loop string) engine.Loop {
 				return r.dog.Loop(loop)
 			}
 			d.Logger = slog.New(r.logs)
 			onRemove(r.remove)(d)
-		})
+		}}, edits...)...)
 
 		r.e.OnWorkTenant(r.sending)
 		r.e.OnWorkRun(r.running)
@@ -2442,7 +2447,7 @@ func TestALateAttachStartsNoAgeTickAfterClose(t *testing.T) {
 			}
 		})
 		r.e.OnJoining(func(what string) {
-			if what == "a retried open or the salvage loop" {
+			if what == "a retried open, the salvage loop or the removal rescan" {
 				close(stopped)
 			}
 		})
