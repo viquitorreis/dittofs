@@ -181,7 +181,8 @@ type Engine struct {
 	// work is a test's hooks on the work queues.
 	work workHooks
 	// queueWaits times every post to a journal's work queue (area
-	// work_queue), as each waits for its scheduler's lock.
+	// work_queue), as each waits for its scheduler's lock, and the waits for
+	// the lock of its removal lists.
 	queueWaits lockWaits
 
 	// workTotals, when set, is the total of each source of the work queues
@@ -834,11 +835,8 @@ func (e *Engine) counters(s *Stats, table bindings) {
 		s.FillDeclines = map[string]int64{declinedLowWater: lw, declinedScan: sc, declinedBound: bd}
 	}
 
-	s.WorkQueueLockWaits = Series{
-		Count: e.queueWaits.count.Load(),
-		Total: time.Duration(e.queueWaits.total.Load()),
-	}
-	s.FileStateLockWaits = Series{Count: e.files.waits.count.Load(), Total: time.Duration(e.files.waits.total.Load())}
+	s.FileStateLockWaits = e.files.waits.series()
+	s.WorkQueueLockWaits = e.queueWaits.series()
 	for id, b := range table {
 		if b.holdsNoJournal() || b.flow == nil {
 			continue

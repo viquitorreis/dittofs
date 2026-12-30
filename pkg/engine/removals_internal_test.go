@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/sim"
+	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
@@ -606,6 +608,68 @@ func TestRemovalsBehindACloneNeverStall(t *testing.T) {
 
 	if out := q.removals.run(t.Context(), k); out != workqueue.Done {
 		t.Errorf("the run that left work of the file's own answers %v, want Done", out)
+	}
+}
+
+// The room of a release behind a clone is free before its caller hears: a
+// caller that retries at once would be refused for its own room otherwise.
+func TestAReleaseBehindACloneFreesItsRoomBeforeItAnswers(t *testing.T) {
+	q, b, _, _ := newOwed(t)
+	b.gc = &groupCommit{
+		e:     q.e,
+		queue: q,
+	}
+	f := entity.NewFileID()
+
+	told, err := q.e.behindClone(b, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	o := q.removals.lists[removalKeyOf(b, f)].obligations[0]
+	ran := make(chan answer, 1)
+
+	// Held, the lists' lock stops the run where it frees the room.
+	q.removals.mu.Lock()
+
+	go func() {
+		ran <- o.run(t.Context())
+	}()
+
+	inTime(t, "the run's wait for the lists' lock", func() {
+		for q.e.queueWaits.waiting.Load() == 0 {
+			runtime.Gosched()
+		}
+	})
+
+	early := len(told)
+	q.removals.mu.Unlock()
+
+	if early != 0 {
+		t.Error("the caller was answered before its room was free")
+	}
+
+	var got answer
+
+	inTime(t, "the run", func() {
+		got = <-ran
+	})
+
+	if got != itemDone {
+		t.Errorf("the run answers %d, want %d", got, itemDone)
+	}
+
+	inTime(t, "the release behind the clone", func() {
+		err = <-told
+	})
+
+	var d *vfserr.Delay
+	if !errors.As(err, &d) || d.Cause != vfserr.DelayClone {
+		t.Errorf("the release behind the clone answers %v, want DelayClone", err)
+	}
+
+	if n := q.removals.slots; n != 0 {
+		t.Errorf("%d removals counted in memory after the answer, want 0", n)
 	}
 }
 

@@ -1416,6 +1416,33 @@ func (e *Engine) SlotsInUse() int {
 	return e.WatchSlots()()
 }
 
+// HoldRemovalLists holds the lock of every journal's removal lists, and
+// answers what lets go of it.
+func (e *Engine) HoldRemovalLists() (release func()) {
+	e.gcMu.Lock()
+	defer e.gcMu.Unlock()
+
+	var held []*removalLists
+
+	for _, g := range e.gcs {
+		if g.queue != nil {
+			g.queue.removals.mu.Lock()
+			held = append(held, g.queue.removals)
+		}
+	}
+
+	return func() {
+		for _, l := range held {
+			l.mu.Unlock()
+		}
+	}
+}
+
+// RemovalListsWaiting is the callers waiting for a removal lists' lock now.
+func (e *Engine) RemovalListsWaiting() int64 {
+	return e.queueWaits.waiting.Load()
+}
+
 // WatchSlots answers SlotsInUse over the journals of now, whose count can
 // then be read once Close let go of them.
 func (e *Engine) WatchSlots() func() int {
