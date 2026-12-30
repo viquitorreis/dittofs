@@ -53,21 +53,27 @@ func (q *journalQueue) serve() {
 // removal.rescan, counted from the end of the last rescan, until the lists
 // close, and the engine joins it with its retries. The first comes one period
 // after since: the start posted what the index held. New settings move the
-// next one, and never put it off by being applied.
+// next one, and never put it off by being applied. A removal a share's full
+// room made the engine forget brings it forward, to offload.retry_min after
+// the last one, so a room that stays full is not read for over and over.
 func (l *removalLists) rescanLoop(since time.Duration) {
 	defer l.e.retrying.wg.Done()
+
+	missed := false
 
 	for {
 		if l.ctx.Err() != nil {
 			return
 		}
 
-		left := since + l.e.rescanEvery() - l.e.d.Clock.Elapsed()
+		left := since + l.e.rescanEvery(missed) - l.e.d.Clock.Elapsed()
 		if left > 0 {
 			select {
 			case <-l.ctx.Done():
 				return
 			case <-l.applied:
+			case <-l.missed:
+				missed = true
 			case <-l.e.d.Clock.After(left):
 			}
 
@@ -76,17 +82,30 @@ func (l *removalLists) rescanLoop(since time.Duration) {
 
 		l.rescan()
 
+		missed = false
 		since = l.e.d.Clock.Elapsed()
 	}
 }
 
-// rescanEvery is removal.rescan as last applied.
-func (e *Engine) rescanEvery() time.Duration {
-	if s := e.settings.Load(); s != nil {
+// rescanEvery is the time from one rescan to the next in the settings last
+// applied: removal.rescan, or offload.retry_min when shorter and a removal was
+// missed.
+//
+// decision: a missed removal does not start a rescan at once. A share whose
+// room stays full refuses one at every truncate, and each would read the index
+// again for nothing. Rescan at once if a removal waiting offload.retry_min for
+// the room just given back is seen to hold space a client needs.
+func (e *Engine) rescanEvery(missed bool) time.Duration {
+	s := e.settings.Load()
+
+	switch {
+	case s == nil:
+		return rescanUnset
+	case missed:
+		return min(s.OffloadRetryMin, s.RemovalRescan)
+	default:
 		return s.RemovalRescan
 	}
-
-	return rescanUnset
 }
 
 // rescan posts again every list and then, shard by shard, the files of the
@@ -117,12 +136,8 @@ func (l *removalLists) repost() []entity.ShardID {
 
 	for _, owing := range []bool{true, false} {
 		for k, list := range l.lists {
-			if len(list.obligations) > 0 != owing {
-				continue
-			}
-
-			if _, lost := l.offer(k, list); lost {
-				l.lose(list)
+			if len(list.obligations) > 0 == owing {
+				l.post(k, list)
 			}
 		}
 	}
@@ -142,6 +157,10 @@ func (l *removalLists) rescanShard(b *binding) {
 	at, around := from, from == rescanMark{}
 
 	for {
+		if at == (rescanMark{}) {
+			l.beginTurn(b)
+		}
+
 		found, end, err := l.readIndex(b, at)
 		if err != nil {
 			if l.ctx.Err() == nil {
@@ -169,6 +188,18 @@ func (l *removalLists) rescanShard(b *binding) {
 		case around && from != rescanMark{} && at.compare(from) >= 0:
 			return
 		}
+	}
+}
+
+// beginTurn has the losses of b's shard counted anew, for a read from the start
+// of its index.
+func (l *removalLists) beginTurn(b *binding) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if lost, ok := l.lost[b.share.Shard]; ok {
+		lost.turn = lostCount{}
+		l.lost[b.share.Shard] = lost
 	}
 }
 
@@ -247,6 +278,13 @@ func (l *removalLists) offerFound(b *binding, found []foundRemoval, end bool) bo
 
 	if end {
 		l.marks[shard] = rescanMark{}
+
+		// Every entry since the start of the index is on a list, so only what
+		// was lost since that start may still be on none.
+		if lost, ok := l.lost[shard]; ok {
+			lost.all = lost.turn
+			l.lost[shard] = lost
+		}
 	}
 
 	return true
@@ -266,7 +304,7 @@ func (l *removalLists) offerFile(b *binding, f entity.FileID, found []foundRemov
 
 	held, lost := l.offer(k, list)
 	if lost && known {
-		l.lose(list)
+		l.forgotten(list)
 	}
 
 	return held

@@ -545,6 +545,167 @@ func TestNewSettingsMoveTheNextRescan(t *testing.T) {
 	})
 }
 
+// rescanGap is offload.retry_min in the tests of a rescan brought forward.
+const rescanGap = 10 * time.Second
+
+// early has a refused removal bring the next rescan forward to rescanGap after
+// the last one.
+func (r *rescanRig) early(t *testing.T) {
+	t.Helper()
+
+	s := enginetest.Settings
+	s.RemovalRescan = rescanPeriod
+	s.OffloadRetryMin, s.OffloadRetryMax = rescanGap, rescanPeriod
+	s.OffloadRetryMaxPressure = rescanPeriod
+
+	if err := r.e.Apply(s); err != nil {
+		t.Fatal(err)
+	}
+
+	synctest.Wait()
+}
+
+// A removal refused for a full room is not left for a whole period: the next
+// rescan comes offload.retry_min after the last one, or after the journal was
+// first served, and no sooner.
+func TestARefusedRemovalBringsTheNextRescanForward(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		after time.Duration
+	}{
+		{name: "in the first period"},
+		{name: "after a rescan", after: rescanPeriod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+				s := r.shares[0]
+				r.early(t)
+				r.start(t, s)
+				r.wait(tc.after)
+
+				f := r.files(t, s, 1)[0]
+				r.lose(t, s, 1, f)
+
+				r.wait(rescanGap - 1)
+				r.wantLeft(t, "just before the gap", s, 1, f)
+
+				r.wait(1)
+				r.wantLeft(t, "at the gap", s, 0, f)
+			})
+		})
+	}
+}
+
+// A rescan a full room stops does not bring the next one forward itself, so a
+// room that stays full is read for once a period.
+func TestARescanTheQueueStopsWaitsForThePeriod(t *testing.T) {
+	rescanBubble(t, 2, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.early(t)
+		r.start(t, r.shares...)
+
+		failing := r.files(t, s, 1)[0]
+		r.runs.fail(true, failing)
+		r.cut(t, s, failing)
+
+		f := r.files(t, s, 1)[0]
+		r.cut(t, s, f)
+
+		r.wait(rescanGap)
+		r.wantLeft(t, "the rescan the queue stopped", s, 1, failing, f)
+
+		if got := r.e.Stats().RemovalsPending; got != 2 {
+			t.Errorf("RemovalsPending = %d after that rescan, want 2", got)
+		}
+
+		// The room is free well before the period ends.
+		r.runs.fail(false, failing)
+
+		for range rescanPeriod/rescanGap - 1 {
+			r.wait(rescanGap)
+		}
+
+		r.wait(rescanGap - 1)
+		r.wantLeft(t, "the room given back", s, 0, failing)
+		r.wantLeft(t, "just before the period", s, 1, f)
+
+		r.wait(1)
+		r.wantLeft(t, "at the period", s, 0, f)
+	})
+}
+
+// A removal refused while a rescan reads the index, too late for that read,
+// brings the next one forward.
+func TestARemovalRefusedDuringARescanIsNotMissed(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.early(t)
+		r.start(t, s)
+
+		read := r.index.park(t, 0)
+		r.wait(rescanPeriod)
+		reachedGate(t, "the rescan's read", read.gate)
+
+		f := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, f)
+		read.open()
+		synctest.Wait()
+
+		r.wait(rescanGap - 1)
+		r.wantLeft(t, "just before the gap", s, 1, f)
+
+		r.wait(1)
+		r.wantLeft(t, "at the gap", s, 0, f)
+	})
+}
+
+// A refused removal stays in the count of those pending when a later run of
+// its file finishes it, until the rescan has read the index from its start to
+// its end. Only the removals refused since that start are then still counted.
+func TestAWholeRescanCountsTheRefusedRemovalsAnew(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		pending := func(when string, want int64) {
+			t.Helper()
+
+			if got := r.e.Stats().RemovalsPending; got != want {
+				t.Errorf("%s: RemovalsPending = %d, want %d", when, got, want)
+			}
+		}
+
+		finished := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, finished)
+		r.cut(t, s, finished)
+		r.wantLeft(t, "its file run again", s, 0, finished)
+
+		files := r.files(t, s, 2)
+		r.lose(t, s, 1, files...)
+		pending("before the first rescan", 3)
+
+		r.wait(rescanPeriod)
+		r.wantLeft(t, "the first rescan", s, 0, files[0])
+		r.wantLeft(t, "the first rescan", s, 1, files[1])
+		pending("a rescan stopped half way", 3)
+
+		// The second rescan ends the index and stops at the file refused since.
+		r.lose(t, s, 1, files[0])
+		r.runs.fail(true, files[1])
+		r.wait(rescanPeriod)
+		pending("the index read to its end", 2)
+
+		r.runs.fail(false, files[1])
+
+		for range 3 {
+			r.wait(rescanPeriod)
+		}
+
+		r.wantLeft(t, "every removal done", s, 0, files...)
+		pending("every removal done", 0)
+	})
+}
+
 // A truncate acknowledged while its share's room is full keeps nothing in
 // memory but one more removal in the count, and the next rescan finishes it.
 func TestATruncateRefusedByTheQueueIsFinishedByTheRescan(t *testing.T) {

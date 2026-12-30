@@ -47,11 +47,27 @@ type removalList struct {
 	streak // of the removals' runs
 }
 
-// lostRemovals is what a share's full room made the engine forget of it.
+// lostRemovals is what a share's full room made the engine forget of it: in
+// all, and since the rescan last began at the start of the share's index.
 type lostRemovals struct {
-	share  entity.ShareID
+	share entity.ShareID
+	all   lostCount
+	turn  lostCount
+}
+
+// lostCount is a number of removals and when the first of them was seen.
+type lostCount struct {
 	count  int64
 	oldest time.Time
+}
+
+// add counts one removal more, seen at.
+func (c *lostCount) add(at time.Time) {
+	c.count++
+
+	if c.oldest.IsZero() || at.Before(c.oldest) {
+		c.oldest = at
+	}
 }
 
 // removalLists is the removal work of one journal, by the key of its file: the
@@ -94,6 +110,7 @@ type removalLists struct {
 	next   chan struct{} // closed as the next run begins
 
 	applied chan struct{} // wakes the rescan to new settings
+	missed  chan struct{} // wakes the rescan to removals lost
 }
 
 func newRemovalLists(e *Engine, q *journalQueue) *removalLists {
@@ -117,6 +134,7 @@ func newRemovalLists(e *Engine, q *journalQueue) *removalLists {
 		marks:    map[entity.ShardID]rescanMark{},
 		next:     make(chan struct{}),
 		applied:  make(chan struct{}, 1),
+		missed:   make(chan struct{}, 1),
 	}
 }
 
@@ -273,14 +291,24 @@ func (l *removalLists) post(k workqueue.Key, list *removalList) bool {
 	return held
 }
 
-// lose counts the removals not done of a list its share has no room for.
-//
-// decision: a removal lost here is counted until a restart, though a later
-// run of its file finishes it, since the run does not know what was lost: the
-// gauge reads too high rather than hide a removal left behind. Until then
-// or a restart its space stays taken, so this must not ship without a rescan of
-// the unfinished-removal index, which posts it again and recounts.
+// lose is forgotten for a list that a rescan's read of the index did not offer,
+// and brings the next rescan forward to find it again.
 func (l *removalLists) lose(list *removalList) {
+	l.forgotten(list)
+
+	select {
+	case l.missed <- struct{}{}:
+	default:
+	}
+}
+
+// forgotten counts the removals not done of a list its share has no room for.
+//
+// decision: a removal lost here is counted until the rescan has read the whole
+// index, though a later run of its file finishes it, since the run does not
+// know what was lost: the gauge reads too high rather than hide a removal left
+// behind. Count by file if a gauge high for that long misleads.
+func (l *removalLists) forgotten(list *removalList) {
 	shard := list.b.share.Shard
 	was := l.lost[shard]
 	was.share = list.b.share.ID
@@ -290,11 +318,8 @@ func (l *removalLists) lose(list *removalList) {
 			continue
 		}
 
-		was.count++
-
-		if was.oldest.IsZero() || r.seen.Before(was.oldest) {
-			was.oldest = r.seen
-		}
+		was.all.add(r.seen)
+		was.turn.add(r.seen)
 	}
 
 	l.lost[shard] = was
@@ -908,13 +933,13 @@ func (q *journalQueue) removalFiguresOf() map[entity.ShareID]removalFigures {
 	}
 
 	for _, lost := range l.lost {
-		if lost.count == 0 {
+		if lost.all.count == 0 {
 			continue
 		}
 
 		f := out[lost.share]
-		f.pending += lost.count
-		f.oldest = max(f.oldest, now.Sub(lost.oldest))
+		f.pending += lost.all.count
+		f.oldest = max(f.oldest, now.Sub(lost.all.oldest))
 		out[lost.share] = f
 	}
 

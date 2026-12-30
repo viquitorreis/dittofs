@@ -350,6 +350,9 @@ func TestTheGaugesCountRemovalsTheQueueRefused(t *testing.T) {
 
 		return left == 0
 	})
+	u.until(t, "no removal counted once all are done", func() bool {
+		return u.e.Stats().RemovalsPending == 0
+	})
 }
 
 // A share past its own part of the queue's total has its removals refused as
