@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/metadata/kv"
+	"github.com/cubbit/dittofs/pkg/metadata/kv/keys"
 	"github.com/cubbit/dittofs/pkg/metadata/metadatatest"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 )
@@ -1137,6 +1139,75 @@ func TestAListingErrorFailsStartAndClosesTheJournal(t *testing.T) {
 	}
 
 	r.wantPosted(t, 0)
+}
+
+// A removal the index lists whose record is missing, or does not decode, fails
+// Start with an error naming the share, the file and the version: a clone's
+// source is protected from its destination's removal record, so serving past
+// a record that cannot be read could free bytes the clone still copies.
+func TestABadRemovalRecordFailsStartNamingIt(t *testing.T) {
+	v := entity.VersionOf(7)
+
+	for name, spoil := range map[string]func(tx kv.Txn, key []byte) error{
+		"missing": func(tx kv.Txn, key []byte) error {
+			return tx.Delete(key)
+		},
+		"undecodable": func(tx kv.Txn, key []byte) error {
+			return tx.Set(key, []byte{0xff})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			f := r.removalIn(t, r.one, "a", v)
+
+			file := keys.ID(keys.ID([]byte{keys.KindF}, r.one.ID[:]), f[:])
+			key := keys.Version(append(file, keys.FRm), v)
+
+			// The store's check at the test's end reads every removal, so
+			// the record is put back.
+			var record []byte
+
+			if err := r.db.Update(t.Context(), func(tx kv.Txn) error {
+				b, err := tx.Get(key)
+				if err != nil {
+					return err
+				}
+
+				record = bytes.Clone(b)
+
+				return spoil(tx, key)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Cleanup(func() {
+				if err := r.db.Update(context.Background(), func(tx kv.Txn) error {
+					return tx.Set(key, record)
+				}); err != nil {
+					t.Error(err)
+				}
+			})
+
+			r.atRestart()
+
+			err := r.start(t)
+			if err == nil {
+				t.Fatal("Start served a share with a removal record it cannot read")
+			}
+
+			for _, want := range []string{
+				fmt.Sprint(r.one.ID),
+				fmt.Sprint(f),
+				fmt.Sprintf("%x", v),
+			} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Start = %q, want it to name %s", err, want)
+				}
+			}
+
+			r.wantPosted(t, 0)
+		})
+	}
 }
 
 // A clone removal that cannot be rebuilt fails Start whether its file is the
