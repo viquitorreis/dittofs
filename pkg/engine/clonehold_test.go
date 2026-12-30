@@ -753,7 +753,14 @@ func TestRemovalsOfACloningDestinationWaitForIt(t *testing.T) {
 	if got := u.read(t, dst, 4096, mib-4096); !bytes.Equal(got, fill(mib-4096, 's')) {
 		t.Error("the destination extent around the punch does not read the source")
 	}
-	u.clone(t, other, dst, vfserr.Extent{DstOff: mib, Len: mib})
+
+	// The punch's phase 2 may still be running or queued: the clone's then
+	// waits for its retry, which only the clock ends.
+	second := u.startClone(ctx, other, dst, vfserr.Extent{DstOff: mib, Len: mib})
+	if err := u.answered(t, "the clone onto the destination once done", second); err != nil {
+		t.Fatalf("Clone onto the destination once done: %v", err)
+	}
+
 	if got := u.read(t, dst, mib, mib); !bytes.Equal(got, fill(mib, 'o')) {
 		t.Error("the clone onto the destination once done does not read its source")
 	}

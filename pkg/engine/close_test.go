@@ -898,7 +898,21 @@ func TestCloseJoinsACloneGoroutineThatIgnoresItsContext(t *testing.T) {
 	})
 
 	t.Run("released", func(t *testing.T) {
-		u, h := clonedHookedUnit(t)
+		// Close ended the clone's context before its phase 1. A store may still
+		// commit under an ended context, and the clone then rightly frees the
+		// guard: this one refuses, so the clone is cut short.
+		u, h := clonedHookedUnit(t, onClone(func(
+			ctx context.Context,
+			next engine.Existence,
+			op metadata.CloneOp,
+			pending []metadata.PendingOp,
+		) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+
+			return next.Clone(ctx, op, pending)
+		}))
 		src := u.committedFile(t, "src", fill(mib, 's'))
 		dst := u.create(t, "dst")
 		release, answer := u.heldBeforePhase1(t, h, src, dst, vfserr.Extent{Len: mib})

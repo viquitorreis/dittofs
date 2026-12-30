@@ -896,6 +896,22 @@ func (e *Engine) HoldRemovalLoop(j Journal) (run func()) {
 	}
 }
 
+// HoldAgeTick stands an age tick not yet returned in j's queue, so Close waits
+// for it, its closed state set and the retry of refused journals not yet
+// cancelled. The function returned ends the tick, once.
+func (e *Engine) HoldAgeTick(j Journal) (end func()) {
+	q := e.queueOf(j)
+	ticking := make(chan struct{})
+
+	q.mu.Lock()
+	q.ticking = ticking
+	q.mu.Unlock()
+
+	return sync.OnceFunc(func() {
+		close(ticking)
+	})
+}
+
 // LifecycleMutexFree reports whether the lifecycle mutex is free now, for a
 // test that holds a call in I/O and asserts the mutex is not held across it.
 func (e *Engine) LifecycleMutexFree() bool {

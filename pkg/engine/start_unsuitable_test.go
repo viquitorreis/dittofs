@@ -478,11 +478,14 @@ func TestCloseTakesBackTheCloneALateAttachRebuilt(t *testing.T) {
 		}
 	})
 
-	// The rig's removal runs, held until run, hold Close past its closed
-	// state and short of cancelling the retry. A retried open let go before
-	// Close began would attach, and Close leaves the guard of an attached
-	// clone it cut short held, for the next start to rebuild.
-	waiting := joinOf(m.e, "the work queue")
+	// An age tick not yet returned holds Close past its closed state and short
+	// of cancelling the retry. A retried open let go before Close began would
+	// attach, and Close leaves the guard of an attached clone it cut short
+	// held, for the next start to rebuild.
+	endTick := m.e.HoldAgeTick(m.j)
+	t.Cleanup(endTick)
+
+	waiting := joinOf(m.e, "the age tick")
 	closed := closing(m.e, t.Context())
 
 	reached(t, waiting, closed)
@@ -490,7 +493,7 @@ func TestCloseTakesBackTheCloneALateAttachRebuilt(t *testing.T) {
 	eventually(t, "the overtaken open closes the journal it opened", func() bool {
 		return slices.Contains(closeEvents(m.starter), "close journal")
 	})
-	m.run()
+	endTick()
 
 	if err := <-closed; err != nil {
 		t.Fatalf("Close = %v", err)
