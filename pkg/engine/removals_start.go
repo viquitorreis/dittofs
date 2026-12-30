@@ -138,7 +138,7 @@ func (e *Engine) collectFile(o *opened, b *binding, entries []entity.UnfinishedR
 			cloning = true
 		}
 
-		removals = append(removals, listedOf(u))
+		removals = append(removals, listedOf(u, nil))
 	}
 
 	if cloning {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/engine/enginetest"
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
+	"github.com/cubbit/dittofs/pkg/metadata/kv/keys"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 )
 
@@ -181,9 +183,16 @@ func rescanBubble(t *testing.T, n, room int, f func(t *testing.T, r *rescanRig))
 func (r *rescanRig) period(t *testing.T, d time.Duration) {
 	t.Helper()
 
+	r.periods(t, d, d)
+}
+
+// periods applies rescan as removal.rescan and retry as a retry's wait.
+func (r *rescanRig) periods(t *testing.T, rescan, retry time.Duration) {
+	t.Helper()
+
 	s := enginetest.Settings
-	s.RemovalRescan = d
-	s.OffloadRetryMin, s.OffloadRetryMax, s.OffloadRetryMaxPressure = d, d, d
+	s.RemovalRescan = rescan
+	s.OffloadRetryMin, s.OffloadRetryMax, s.OffloadRetryMaxPressure = retry, retry, retry
 
 	if err := r.e.Apply(s); err != nil {
 		t.Fatal(err)
@@ -282,11 +291,16 @@ func (r *rescanRig) lose(t *testing.T, s engine.Share, n int, files ...entity.Fi
 	}
 }
 
-// left is how many unfinished removals of file f the store lists.
-func (r *rescanRig) left(t *testing.T, s engine.Share, f entity.FileID) int {
+// removals is the versions of the unfinished removals of file f the store
+// lists, one whose record does not read included.
+func (r *rescanRig) removals(
+	t *testing.T,
+	s engine.Share,
+	f entity.FileID,
+) []entity.JournalVersion {
 	t.Helper()
 
-	n := 0
+	var versions []entity.JournalVersion
 
 	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
 		context.Background(),
@@ -295,16 +309,16 @@ func (r *rescanRig) left(t *testing.T, s engine.Share, f entity.FileID) int {
 		entity.FileID{},
 		entity.JournalVersion{},
 	) {
-		if err != nil {
+		if err != nil && u.File.IsZero() {
 			t.Fatal(err)
 		}
 
 		if u.File == f {
-			n++
+			versions = append(versions, u.Version)
 		}
 	}
 
-	return n
+	return versions
 }
 
 // wantLeft fails unless each of files has n unfinished removals.
@@ -318,7 +332,7 @@ func (r *rescanRig) wantLeft(
 	t.Helper()
 
 	for i, f := range files {
-		if got := r.left(t, s, f); got != n {
+		if got := len(r.removals(t, s, f)); got != n {
 			t.Errorf("%s: file %d of %d has %d unfinished removals, want %d",
 				when, i, len(files), got, n)
 		}
@@ -426,6 +440,29 @@ func TestAFailedReadLeavesTheRescanWhereItWas(t *testing.T) {
 		r.wait(rescanPeriod)
 		r.wantLeft(t, "the rescan after it", s, 0, files[1])
 		r.wantLeft(t, "the rescan after it", s, 1, files[0], files[2])
+	})
+}
+
+// An index key that does not decode while the share is served, which names no
+// file, keeps none behind it waiting.
+func TestARescanPassesAKeyThatDoesNotDecode(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		files := r.files(t, s, 2)
+		r.lose(t, s, 1, files...)
+
+		// Cut within the file's id, all zeros, so it is in front of every file.
+		key := removalEntry(s, entity.FileID{}, entity.JournalVersion{})
+		repair := damage(t, r.db, key[:len(key)-keys.IDLen-6], []byte{})
+
+		for range files {
+			r.wait(rescanPeriod)
+		}
+
+		repair()
+		r.wantLeft(t, "after two rescans past the key", s, 0, files...)
 	})
 }
 
@@ -703,6 +740,177 @@ func TestAWholeRescanCountsTheRefusedRemovalsAnew(t *testing.T) {
 
 		r.wantLeft(t, "every removal done", s, 0, files...)
 		pending("every removal done", 0)
+	})
+}
+
+// stalled is the detail of file f's removal_stalled, empty when it has none.
+func (r *rescanRig) stalled(s engine.Share, f entity.FileID) string {
+	c, _ := shareCondition(r.e.Stats(), s.ID, "removal_stalled", f)
+
+	return c.Detail
+}
+
+// unreadAt is the detail of the stall of file f on its removal at version v,
+// whose record does not decode.
+func unreadAt(f entity.FileID, v entity.JournalVersion) string {
+	return fmt.Sprintf("file %v: engine: the unfinished removal at version %x: "+
+		"codec: unknown version 255", f, v)
+}
+
+// An entry whose record does not decode while the share is served stalls its
+// own file and keeps none behind it waiting. Once the record reads again, the
+// next rescan clears the stall and the file's removal is done.
+func TestARescanPassesAnUnreadEntryAndReadsItAgain(t *testing.T) {
+	rescanBubble(t, 1, 2, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		files := r.files(t, s, 4)
+		bad, rest := files[0], files[1:]
+		r.lose(t, s, 2, files...)
+
+		v := r.removals(t, s, bad)[0]
+		repair := damage(t, r.db, removalRecord(s.ID, bad, v), []byte{0xff})
+
+		// The file unread holds one of the two places.
+		for range rest {
+			r.wait(rescanPeriod)
+		}
+
+		r.wantLeft(t, "after three rescans", s, 0, rest...)
+
+		for range 4 {
+			r.wait(rescanPeriod)
+		}
+
+		if got, want := r.stalled(s, bad), unreadAt(bad, v); got != want {
+			t.Errorf("the file unread is stalled on %q, want %q", got, want)
+		}
+
+		for i, f := range rest {
+			if got := r.stalled(s, f); got != "" {
+				t.Errorf("file %d behind it is stalled on %q", i, got)
+			}
+		}
+
+		// The file's next run is far off, so only the rescan can clear the stall.
+		r.periods(t, rescanPeriod, time.Hour)
+		r.wait(rescanPeriod)
+		repair()
+		r.wait(rescanPeriod)
+
+		if got := r.stalled(s, bad); got != "" {
+			t.Errorf("the file is stalled on %q once a rescan read it", got)
+		}
+
+		// Reading it again made it no younger: the first rescan listed it, and
+		// eight have come since.
+		if got, want := r.e.Stats().OldestRemoval, 8*rescanPeriod; got != want {
+			t.Errorf("OldestRemoval = %v once the entry was read again, want %v", got, want)
+		}
+
+		r.wantLeft(t, "before the file's next run", s, 1, bad)
+		r.wait(time.Hour)
+		r.wantLeft(t, "the record read again", s, 0, bad)
+
+		if got := r.e.Stats().RemovalsPending; got != 0 {
+			t.Errorf("RemovalsPending = %d with every removal done, want 0", got)
+		}
+	})
+}
+
+// A file with two entries unread stays stalled when one of them reads again,
+// and is freed once the other is gone from the index.
+func TestAFileStaysStalledWhileAnEntryIsUnread(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		f := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, f)
+		r.lose(t, s, 1, f)
+
+		versions := r.removals(t, s, f)
+		if len(versions) != 2 {
+			t.Fatalf("%d removals listed, want 2", len(versions))
+		}
+
+		first := removalRecord(s.ID, f, versions[0])
+		second := removalRecord(s.ID, f, versions[1])
+		repair := damage(t, r.db, first, []byte{0xff})
+		damage(t, r.db, second, []byte{0xff})
+
+		for range 7 {
+			r.wait(rescanPeriod)
+		}
+
+		if got, want := r.stalled(s, f), unreadAt(f, versions[0]); got != want {
+			t.Errorf("the file is stalled on %q, want %q", got, want)
+		}
+
+		repair()
+		r.wait(rescanPeriod)
+		r.wait(rescanPeriod)
+
+		// The kind is of the one read again, which the other keeps waiting.
+		want := strings.Replace(unreadAt(f, versions[1]), ":", ", kind truncate:", 1)
+		if got := r.stalled(s, f); got != want {
+			t.Errorf("one entry read again: the file is stalled on %q, want %q", got, want)
+		}
+
+		damage(t, r.db, second, nil)
+		damage(t, r.db, removalEntry(s, f, versions[1]), nil)
+		r.wait(rescanPeriod)
+
+		if got := r.stalled(s, f); got != "" {
+			t.Errorf("the other entry gone: the file is stalled on %q", got)
+		}
+
+		r.wait(rescanPeriod)
+		r.wantLeft(t, "no entry unread", s, 0, f)
+
+		if got := r.e.Stats().RemovalsPending; got != 0 {
+			t.Errorf("RemovalsPending = %d with every removal done, want 0", got)
+		}
+	})
+}
+
+// A file truncated while a rescan reads its unread entry again keeps the new
+// removal, which that read is too early to find.
+func TestARemovalListedDuringARereadIsKept(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		f := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, f)
+		damage(t, r.db, removalRecord(s.ID, f, r.removals(t, s, f)[0]), nil)
+		r.wait(rescanPeriod)
+
+		reread := r.index.park(t, 0)
+		r.wait(rescanPeriod)
+		reachedGate(t, "the read of the file's entries", reread.gate)
+		r.cut(t, s, f)
+
+		// The rescan goes no further, so it does not list the removal again.
+		index := r.index.park(t, 0)
+
+		reread.open()
+		reachedGate(t, "the read of the index", index.gate)
+
+		pending := r.e.Stats().RemovalsPending
+
+		index.open()
+		synctest.Wait()
+
+		// The one refused at first is counted twice until the index was read whole.
+		if pending != 2 {
+			t.Errorf("RemovalsPending = %d, want 2: the entry unread and the new one", pending)
+		}
+
+		r.wantLeft(t, "before its retry", s, 2, f)
+		r.wait(rescanPeriod)
+		r.wantLeft(t, "a period later", s, 1, f)
 	})
 }
 

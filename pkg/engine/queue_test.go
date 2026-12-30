@@ -21,6 +21,7 @@ import (
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
+	"github.com/cubbit/dittofs/pkg/metadata/kv"
 	"github.com/cubbit/dittofs/pkg/metadata/metadatatest"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 	"github.com/cubbit/dittofs/pkg/workqueue"
@@ -45,6 +46,7 @@ type workRig struct {
 	*bubble
 
 	fs     *metadatatest.FS
+	db     kv.KV // the store's, for a test to damage a record
 	dog    *monitor.Watchdog
 	logs   logRecorder
 	shares []engine.Share // the store's shares; a test starts or binds each
@@ -72,7 +74,8 @@ func workBubble(
 ) {
 	t.Helper()
 
-	fs, _ := bubbleFS(t)
+	fs, faults := bubbleFS(t)
+	db := newOutsideKV(t, faults)
 	shares := []engine.Share{bubbleShare(t, fs)}
 
 	for i := 1; i < n; i++ {
@@ -92,6 +95,7 @@ func workBubble(
 	synctest.Test(t, func(t *testing.T) {
 		r := &workRig{
 			fs:     fs,
+			db:     db,
 			logs:   newLogRecorder(),
 			shares: shares,
 		}

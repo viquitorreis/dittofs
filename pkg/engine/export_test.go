@@ -772,7 +772,7 @@ func (q *journalQueue) listed(f entity.FileID) (n int, stalled bool) {
 	for _, list := range q.removals.lists {
 		n += len(list.obligations)
 
-		if len(list.removals) > 0 || list.bad != nil {
+		if len(list.removals) > 0 {
 			n++
 		}
 

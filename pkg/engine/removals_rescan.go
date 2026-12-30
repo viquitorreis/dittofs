@@ -108,20 +108,123 @@ func (e *Engine) rescanEvery(missed bool) time.Duration {
 	}
 }
 
-// rescan posts again every list and then, shard by shard, the files of the
-// index from where the last rescan stopped, so a removal the full queue made
-// the engine forget is not left to the next start (RFC 8 §6.1).
+// rescan reads again the entries that could not be read, posts again every list
+// and then, shard by shard, the files of the index from where the last rescan
+// stopped, so a removal a share's full room made the engine forget is not left
+// to the next start (RFC 8 §6.1).
 //
 // decision: a queue whose every place is held by files that keep failing
 // refuses each rescan at the same file, and what is behind it waits until one
 // of them ends: a file listed is never put aside for one that is not. Give
 // the place of a stalled file away if a share is found stuck so.
 func (l *removalLists) rescan() {
+	for _, list := range l.unreadLists() {
+		l.reread(list)
+	}
+
 	for _, shard := range l.repost() {
 		if b := l.q.bindingOf(shard); b != nil {
 			l.rescanShard(b)
 		}
 	}
+}
+
+// unreadLists is the lists of the shares served with an entry that could not be
+// read.
+func (l *removalLists) unreadLists() []*removalList {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	var lists []*removalList
+
+	for _, list := range l.lists {
+		if _, why := list.unread(); why != nil && !list.b.gate.isShut() {
+			lists = append(lists, list)
+		}
+	}
+
+	return lists
+}
+
+// reread reads again the entries of list that could not be read. One that
+// reads is a removal as any other, and one gone from the index leaves the
+// list. Once none is left unread the file's failures and its removal_stalled
+// clear: they were of what could not be read.
+//
+// The read holds no lock, so it may miss a removal listed meanwhile: it says
+// something only of the entries unread as it began, which no transaction
+// writes again. One that fails, or meets a key that does not decode, which may
+// be of this file, says nothing.
+func (l *removalLists) reread(list *removalList) {
+	l.mu.Lock()
+	versions, _ := list.unread()
+	l.mu.Unlock()
+
+	found, err := l.readFile(list)
+	if err != nil {
+		if l.ctx.Err() == nil {
+			l.e.d.Logger.Warn("unfinished removals of a file not read again",
+				"share", list.b.share.ID, "file", list.f, "err", err)
+		}
+
+		return
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// The file may have a new list since, or none.
+	if l.lists[removalKeyOf(list.b, list.f)] != list {
+		return
+	}
+
+	list.removals = slices.DeleteFunc(list.removals, func(r listedRemoval) bool {
+		_, ok := found[r.version]
+
+		return !ok && slices.Contains(versions, r.version)
+	})
+
+	for i, r := range list.removals {
+		if slices.Contains(versions, r.version) {
+			list.removals[i] = found[r.version]
+			list.removals[i].seen = r.seen
+		}
+	}
+
+	if _, why := list.unread(); why == nil {
+		l.clear(list, &list.streak)
+	}
+}
+
+// readFile reads the entries of the index of list's file, by version, within
+// the conflict bound and with no lock held.
+func (l *removalLists) readFile(
+	list *removalList,
+) (map[entity.JournalVersion]listedRemoval, error) {
+	ctx, cancel := l.e.bounded(l.ctx)
+	defer cancel()
+
+	found := map[entity.JournalVersion]listedRemoval{}
+
+	for u, err := range l.e.d.Content.UnfinishedRemovals(
+		ctx,
+		list.b.share.ID,
+		uint64(list.b.share.Shard),
+		list.f,
+		entity.JournalVersion{},
+	) {
+		if err != nil && u.File.IsZero() {
+			return nil, err
+		}
+
+		if u.File != list.f {
+			break
+		}
+
+		found[u.Version] = listedOf(u, err)
+	}
+
+	return found, nil
 }
 
 // repost posts every list again, those that owe memory something first, and

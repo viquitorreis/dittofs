@@ -27,8 +27,10 @@ type listedRemoval struct {
 	version entity.JournalVersion
 	kind    entity.RemovalKind
 	done    bool
-	bad     bool      // its entry could not be read, so no run finishes it
 	seen    time.Time // when the engine listed it
+	// bad is why its entry could not be read, nil when it was: no run finishes
+	// it until a rescan reads it.
+	bad error
 }
 
 // removalList is the work one file has left, which its one key runs. The
@@ -39,10 +41,6 @@ type removalList struct {
 	// obligations is what only memory knows of, in the order it runs.
 	obligations []*obligation
 	removals    []listedRemoval
-	// bad is why an entry of the file could not be listed: its runs finish
-	// the file's other removals and fail with it, so the file never reads as
-	// finished.
-	bad error
 
 	streak // of the removals' runs
 }
@@ -343,8 +341,8 @@ func (q *journalQueue) index(b *binding) {
 // tenant included (RFC 8 §6.1).
 //
 // decision: an entry that cannot be read leaves its file failing at its
-// backoff until it stalls, and the Bind goes on, where a start refuses to
-// serve. The share is one the start was not given, so its journal and its
+// backoff until a rescan reads it, and the Bind goes on, where a start refuses
+// to serve. The share is one the start was not given, so its journal and its
 // index may hold a clone of this node not done, which only a start rebuilds.
 // Its batches never run meanwhile: the store refuses them to a caller that
 // does not hold the source, so its file waits for a restart, and refusing the
@@ -408,35 +406,45 @@ func (l *removalLists) keepFound(
 	f entity.FileID,
 	found []foundRemoval,
 ) (list *removalList, kept bool) {
-	removals := make([]listedRemoval, 0, len(found))
-
-	var bad error
-
-	for _, u := range found {
-		r := listedOf(u.UnfinishedRemoval)
-		r.bad = u.err != nil
-		removals = append(removals, r)
-
-		if r.bad {
-			bad = fmt.Errorf("engine: the unfinished removal at version %x: %w", u.Version, u.err)
-		}
+	removals := make([]listedRemoval, len(found))
+	for i, u := range found {
+		removals[i] = listedOf(u.UnfinishedRemoval, u.err)
 	}
 
-	list, kept = l.keep(b, f, removals)
-	if kept && bad != nil {
-		list.bad = bad
-	}
-
-	return list, kept
+	return l.keep(b, f, removals)
 }
 
-// listedOf is u as a list holds it.
-func listedOf(u entity.UnfinishedRemoval) listedRemoval {
-	return listedRemoval{
+// listedOf is u as a list holds it, err why its entry could not be read.
+func listedOf(u entity.UnfinishedRemoval, err error) listedRemoval {
+	r := listedRemoval{
 		version: u.Version,
 		kind:    u.Removal.Kind,
 		done:    u.Removal.Done,
 	}
+
+	if err != nil {
+		r.bad = fmt.Errorf("engine: the unfinished removal at version %x: %w", u.Version, err)
+	}
+
+	return r
+}
+
+// unread is the versions of the list's entries that could not be read, and why
+// the first of them could not. The caller holds the lists' lock.
+func (r *removalList) unread() (versions []entity.JournalVersion, why error) {
+	for _, x := range r.removals {
+		if x.bad == nil {
+			continue
+		}
+
+		if why == nil {
+			why = x.bad
+		}
+
+		versions = append(versions, x.version)
+	}
+
+	return versions, why
 }
 
 // admit records that shard is a tenant of the removal source. A Rebuild's post
@@ -522,10 +530,11 @@ func (l *removalLists) runRemovals(
 ) (a answer, kind entity.RemovalKind, why error) {
 	l.mu.Lock()
 	newest, kind, pending := list.left()
-	bad, none, owes := list.bad, len(list.removals) == 0, len(list.obligations) > 0
+	unread, bad := list.unread()
+	none, owes := len(list.removals) == 0, len(list.obligations) > 0
 	l.mu.Unlock()
 
-	if none && bad == nil {
+	if none {
 		return itemDone, kind, nil
 	}
 
@@ -567,15 +576,16 @@ func (l *removalLists) runRemovals(
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// An entry that cannot be read fails until it is listed again, whatever
+	// An entry that cannot be read fails until a rescan reads it, whatever
 	// the file's other removals come to.
 	if bad == nil && a != itemRetry {
 		l.clear(list, &list.streak)
 	}
 
+	// One a rescan read while this ran was not there for the batches to do.
 	if clean {
 		list.removals = slices.DeleteFunc(list.removals, func(r listedRemoval) bool {
-			return !r.bad && !newest.Less(r.version)
+			return !newest.Less(r.version) && !slices.Contains(unread, r.version)
 		})
 	}
 
@@ -677,7 +687,7 @@ func (l *removalLists) settle(k workqueue.Key, list *removalList, s settling) wo
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(list.obligations) == 0 && len(list.removals) == 0 && list.bad == nil {
+	if len(list.obligations) == 0 && len(list.removals) == 0 {
 		l.forget(k, list)
 
 		return workqueue.Done

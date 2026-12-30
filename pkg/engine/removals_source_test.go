@@ -588,10 +588,17 @@ func TestABadRemovalKeyRefusesTheStartAndTheBind(t *testing.T) {
 func (r *rig) damage(t *testing.T, key, value []byte) (repair func()) {
 	t.Helper()
 
+	return damage(t, r.db, key, value)
+}
+
+// damage is the rig's damage in the store over db.
+func damage(t *testing.T, db kv.KV, key, value []byte) (repair func()) {
+	t.Helper()
+
 	var record []byte
 
 	set := func(ctx context.Context, value []byte) error {
-		return r.db.Update(ctx, func(tx kv.Txn) error {
+		return db.Update(ctx, func(tx kv.Txn) error {
 			b, err := tx.Get(key)
 			if err != nil && !errors.Is(err, kv.ErrNotFound) {
 				return err
