@@ -227,6 +227,7 @@ type Fixture struct {
 	afterSync func([]journal.FileID) bool // see AfterSync; nil once it answered true
 
 	compose  func(*Fixture, *engine.Engine) Service // builds the service each process start composes; nil for none
+	built    func(*engine.Engine)                   // see WithBuilt
 	settings journal.Settings                       // the settings every open of the journal in Dir takes
 	// journalFormatVersion is the journal format version the fixture's
 	// installation records as active, and the version its journal writes.
@@ -631,6 +632,14 @@ func (f *Fixture) FailUpdatesSetting(match func(key []byte) bool) {
 	f.kv.setting.Store(&match)
 }
 
+// SetsRemoval reports whether key is a removal record of file id in the first
+// share, for FailUpdatesSetting.
+func (f *Fixture) SetsRemoval(key []byte, id entity.FileID) bool {
+	file := keys.ID(keys.ID([]byte{keys.KindF}, f.Share.ID[:]), id[:])
+
+	return bytes.HasPrefix(key, append(file, keys.FRm))
+}
+
 // FailUpdatesAfter lets the store's next n Updates through and fails every
 // one after them, as a store that stopped between two batches of a removal
 // does. The next Crash clears it.
@@ -873,6 +882,13 @@ func (f *Fixture) stopService(clean bool) {
 		report("fixture: service stop: %v", err)
 	}
 	f.svc, f.serving = nil, false
+}
+
+// WithBuilt runs built on each engine a start builds, a crash's restart
+// included, before that engine starts: a hook set later misses what a start
+// queues.
+func WithBuilt(built func(*engine.Engine)) Option {
+	return func(f *Fixture) { f.built = built }
 }
 
 // FloorEntries is the smallest entry limit a store opens over, which leaves K at
@@ -1517,6 +1533,10 @@ func (f *Fixture) startOrErr() error {
 	e, err := engine.New(d)
 	if err != nil {
 		t.Fatalf("fixture: engine: %v", err)
+	}
+
+	if f.built != nil {
+		f.built(e)
 	}
 
 	if f.closes && f.compose != nil {

@@ -97,7 +97,7 @@ To see what CI will run for your branch, `test/harness/bin/dt plan --tier pr --b
 | `unit` | `go test -race` over every package; `-short` on pull requests | pr | any machine; `unit/windows` on Windows |
 | `journal-conformance` | the journal's conformance checks, behind their own tag: they fail until the journal they check is written, each a known failure | pr | any machine |
 | `engine-conformance` | the engine's conformance checks against the real journal, behind their own tag, red until the engine and journal calls they need land | pr | any machine |
-| `engine-offload` | the engine's offload rows over the real journal and an in-memory remote store, behind their own tag, red until the offload path they need lands | pr | any machine |
+| `engine-offload` | the engine's offload rows over the real journal and an in-memory remote store, behind their own tag, red until the offload path they need lands, and the check that a restart finds all work after a crash, over 1,000 files, and 100,000 nightly in the `long` option | pr | any machine |
 | `syncer-fairness` | the syncer's fairness rows over the in-memory store, behind their own tag, red until the issue each names lands | pr | any machine |
 | `syncer-bench` | RFC 3 §7.4's syncer benchmarks on the real clock, B1 and B3 over the in-memory store with a simulated link and B2 on the scheduler alone, ten counts each, failing when go test fails or the sub-benchmarks' result lines are not the expected names, one per count | manual | any machine |
 | `syncer-bench-smoke` | the syncer benchmarks `syncer-bench` runs, once each per change, through `syncer-bench`'s script and guard, non-blocking on pull requests | pr | any machine |
@@ -987,6 +987,7 @@ Localstack. The table comes from the registry:
 | `engine-soak` | none | none | none | `pr` | [`test/engine/soak-known.yaml`](../../test/engine/soak-known.yaml) |
 | `engine-soak/long` | none | none | none | `nightly` | [`test/engine/soak-known.yaml`](../../test/engine/soak-known.yaml) |
 | `engine-offload` | none | none | none | `pr` | [`test/engine/offload-known.yaml`](../../test/engine/offload-known.yaml) |
+| `engine-offload/long` | none | none | none | `nightly` | [`test/engine/offload-known.yaml`](../../test/engine/offload-known.yaml) |
 | `syncer-fairness` | none | none | none | `pr` | [`test/syncer/fairness-known.yaml`](../../test/syncer/fairness-known.yaml) |
 | `vfs-stress` | none | none | none | `pr` | [`test/vfs/stress-known.yaml`](../../test/vfs/stress-known.yaml) |
 | `adapter-conformance` | none | none | none | `pr` | [`test/adapter/known.yaml`](../../test/adapter/known.yaml) |
