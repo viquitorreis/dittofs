@@ -443,7 +443,7 @@ func (e *Engine) cloneSources(ctx context.Context, j Journal, s Share, floor jou
 
 	for u, err := range e.d.Content.UnfinishedRemovals(ctx, s.ID, uint64(s.Shard)) {
 		if err != nil {
-			return nil, false, fmt.Errorf("engine: start: list the unfinished removals of share %v: %w", s.ID, err)
+			return nil, false, listingError(s.ID, u, err)
 		}
 
 		if u.Removal.Kind == entity.RemoveClone && !u.Removal.Done && u.Removal.Clone != nil {

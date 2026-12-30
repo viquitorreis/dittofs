@@ -1,6 +1,7 @@
 package metadata
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -506,6 +507,29 @@ func TestUnfinishedRemovals(t *testing.T) {
 	}
 }
 
+// A caller that stops at the first removal is asked for no other.
+func TestUnfinishedRemovalsEndsWithItsCaller(t *testing.T) {
+	f := newContentFix(t, nil)
+
+	for range 2 {
+		file := f.file(0)
+		f.exist(file, write(1, 0, 4*mib))
+		f.remove(file, truncate(2, mib))
+	}
+
+	asked := 0
+
+	f.s.Content().UnfinishedRemovals(t.Context(), f.share, 0)(func(UnfinishedRemoval, error) bool {
+		asked++
+
+		return false
+	})
+
+	if asked != 1 {
+		t.Errorf("%d removals handed to a caller that stopped at the first, want 1", asked)
+	}
+}
+
 // The listing carries each removal's record, so a restart can tell a clone
 // from a plain removal, and a removal done from one not done, without a read
 // of its own.
@@ -577,47 +601,155 @@ func TestUnfinishedRemovalsCarriesTheRecord(t *testing.T) {
 	}
 }
 
-// An index entry whose removal record is gone ends the listing with the
-// store's error: the prune deletes both in one transaction, so a recovery
-// that meets one has met corruption and must not go on as if it were whole.
-func TestUnfinishedRemovalsFailsOnAnEntryWithNoRecord(t *testing.T) {
-	f := newContentFix(t, nil)
-	ctx := context.Background()
-	file := f.file(0)
-	m := entity.Removal{
-		Version: entity.VersionOf(2),
+// removalAt is a truncate not done at version v, for a test that writes its
+// record itself.
+func removalAt(v uint64) entity.Removal {
+	return entity.Removal{
+		Version: entity.VersionOf(v),
 		Extent:  entity.ExtentOf(mib, entity.EndOfFile),
 		Kind:    entity.RemoveTruncate,
 	}
+}
 
-	if err := f.s.kv.Update(ctx, func(tx kv.Txn) error {
-		if err := putRemoval(tx, f.share, file, m); err != nil {
-			return err
+// putRemovals writes three removals of file, at versions 2, 3 and 4.
+func (f *cfix) putRemovals(file entity.FileID) {
+	f.t.Helper()
+
+	if err := f.s.kv.Update(context.Background(), func(tx kv.Txn) error {
+		for v := uint64(2); v <= 4; v++ {
+			if err := putRemoval(tx, f.share, file, removalAt(v)); err != nil {
+				return err
+			}
 		}
 
-		return tx.Delete(removalKey(f.share, file, m.Version))
+		return nil
 	}); err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
+	}
+}
+
+// An index entry whose removal record is gone, or does not decode, is listed
+// with its error and names its file and version, and the entries after it are
+// still listed: one file's bad record must not hide the removals of every
+// file after it, nor pass for a removal that is not there.
+func TestUnfinishedRemovalsListsPastABadEntry(t *testing.T) {
+	ctx := context.Background()
+
+	for _, c := range []struct {
+		name  string
+		spoil func(tx kv.Txn, key []byte) error
+		is    func(error) bool
+	}{
+		{
+			name: "record missing",
+			spoil: func(tx kv.Txn, key []byte) error {
+				return tx.Delete(key)
+			},
+			is: func(err error) bool {
+				return errors.Is(err, kv.ErrNotFound)
+			},
+		},
+		{
+			name: "record undecodable",
+			spoil: func(tx kv.Txn, key []byte) error {
+				return tx.Set(key, []byte{0xff})
+			},
+			is: merrs.FileRecordUndecodable,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newContentFix(t, nil)
+			file := f.file(0)
+			f.putRemovals(file)
+
+			if err := f.s.kv.Update(ctx, func(tx kv.Txn) error {
+				return c.spoil(tx, removalKey(f.share, file, entity.VersionOf(3)))
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var got []UnfinishedRemoval
+
+			var bad []error
+
+			for u, err := range f.s.Content().UnfinishedRemovals(ctx, f.share, 0) {
+				got = append(got, u)
+				bad = append(bad, err)
+			}
+
+			want := []UnfinishedRemoval{
+				{File: file, Version: entity.VersionOf(2), Removal: removalAt(2)},
+				{File: file, Version: entity.VersionOf(3)},
+				{File: file, Version: entity.VersionOf(4), Removal: removalAt(4)},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("listed %+v, want %+v", got, want)
+			}
+
+			if bad[0] != nil || !c.is(bad[1]) || bad[2] != nil {
+				t.Errorf("errors %v, want only the second entry's", bad)
+			}
+		})
+	}
+}
+
+// errReadFailed is failReadKV's failure.
+var errReadFailed = errors.New("an injected read failure")
+
+// failReadKV fails every read of one key, as a store that cannot serve it.
+type failReadKV struct {
+	kv.KV
+	key *[]byte
+}
+
+func (f failReadKV) View(ctx context.Context, fn func(kv.Reader) error) error {
+	return f.KV.View(ctx, func(r kv.Reader) error {
+		return fn(failReader{r, *f.key})
+	})
+}
+
+type failReader struct {
+	kv.Reader
+	key []byte
+}
+
+func (r failReader) Get(key []byte) ([]byte, error) {
+	if r.key != nil && bytes.Equal(key, r.key) {
+		return nil, errReadFailed
 	}
 
-	var listed int
+	return r.Reader.Get(key)
+}
+
+// A store that fails a read ends the listing with that error, and no entry is
+// blamed for it: an outage taken for one file's bad record would stall a
+// healthy file and hide every removal the store could not read.
+func TestUnfinishedRemovalsEndsOnAStoreFailure(t *testing.T) {
+	var key []byte
+
+	f := newContentFix(t, func(db kv.KV) kv.KV {
+		return failReadKV{db, &key}
+	})
+	file := f.file(0)
+	f.putRemovals(file)
+
+	key = removalKey(f.share, file, entity.VersionOf(3))
+
+	var got []UnfinishedRemoval
 
 	var last error
 
-	for u, err := range f.s.Content().UnfinishedRemovals(ctx, f.share, 0) {
-		if err != nil {
-			last = err
-
-			break
-		}
-
-		listed++
-
-		_ = u
+	for u, err := range f.s.Content().UnfinishedRemovals(context.Background(), f.share, 0) {
+		got = append(got, u)
+		last = err
 	}
 
-	if !errors.Is(last, kv.ErrNotFound) || listed != 0 {
-		t.Errorf("listed %d entries, error %v, want none and kv.ErrNotFound", listed, last)
+	if !errors.Is(last, errReadFailed) {
+		t.Fatalf("the listing ended with %v, want the store's failure", last)
+	}
+
+	if len(got) != 1 || got[0].File != (entity.FileID{}) {
+		t.Errorf("listed %+v, want only the failure, naming no file", got)
 	}
 }
 

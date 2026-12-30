@@ -56,16 +56,18 @@ func (e *Engine) collectRemovals(ctx context.Context, o *opened) error {
 
 // collectShard lists one share's shard. The entries of one file are adjacent
 // in the index, so a file's are held while it is read and no more.
+//
+// decision: an entry whose record cannot be read fails Start. A clone's
+// source is protected from its destination's removal record, so serving past
+// a record that does not decode would free bytes the clone still copies, and
+// a missing one would pass for no removal at all. Overturned if a clone's
+// protection is ever rebuilt from another record.
 func (e *Engine) collectShard(ctx context.Context, o *opened, b *binding) error {
 	var file []entity.UnfinishedRemoval
 
 	for u, err := range e.d.Content.UnfinishedRemovals(ctx, b.share.ID, uint64(b.share.Shard)) {
 		if err != nil {
-			return fmt.Errorf(
-				"engine: start: list the unfinished removals of share %v: %w",
-				b.share.ID,
-				err,
-			)
+			return listingError(b.share.ID, u, err)
 		}
 
 		if len(file) > 0 && file[0].File != u.File {
@@ -84,6 +86,22 @@ func (e *Engine) collectShard(ctx context.Context, o *opened, b *binding) error 
 	}
 
 	return e.collectFile(o, b, file)
+}
+
+// listingError is an error of the listing of share's unfinished removals at
+// start, naming the removal when it is of one entry's record.
+func listingError(share entity.ShareID, u entity.UnfinishedRemoval, err error) error {
+	if u.File.IsZero() {
+		return fmt.Errorf("engine: start: list the unfinished removals of share %v: %w", share, err)
+	}
+
+	return fmt.Errorf(
+		"engine: start: share %v: read the unfinished removal of file %v at version %x: %w",
+		share,
+		u.File,
+		u.Version,
+		err,
+	)
 }
 
 // collectFile hands the clones among one file's removals to the rebuild, or
