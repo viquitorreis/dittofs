@@ -536,10 +536,18 @@ func (e *Engine) publishOpened(o *opened) {
 		delete(e.owed, o.dir)
 	}
 
-	// The removals are posted once the table is published, and the loop runs
-	// them on its own goroutine, so Start never waits for a batch.
+	// The removals are posted once the table is published, and run on other
+	// goroutines, so Start never waits for a batch.
 	for _, q := range o.removals {
-		q.b.gc.removals.enqueue(q.it)
+		q.post()
+	}
+
+	if o.journal != nil {
+		for _, b := range o.table {
+			if !b.removed {
+				b.gc.queue.index(b)
+			}
+		}
 	}
 
 	for _, run := range o.rebuilt {
@@ -852,14 +860,24 @@ func (e *Engine) counters(s *Stats, table bindings) {
 		seen[b.gc] = true
 		for r, name := range runResultNames {
 			s.RemovalRuns[name] += b.gc.removals.runs[r].Load()
+
+			if q := b.gc.queue; q != nil {
+				s.RemovalRuns[name] += q.removals.runs[r].Load()
+			}
 		}
 
-		for id, f := range b.gc.removals.byShare() {
-			sh := s.Shares[id]
-			sh.RemovalsPending, sh.OldestRemoval = f.pending, f.oldest
-			s.Shares[id] = sh
-			s.RemovalsPending += f.pending
-			s.OldestRemoval = max(s.OldestRemoval, f.oldest)
+		for _, figures := range []map[entity.ShareID]removalFigures{
+			b.gc.removals.byShare(),
+			b.gc.queue.removalFiguresOf(),
+		} {
+			for id, f := range figures {
+				sh := s.Shares[id]
+				sh.RemovalsPending += f.pending
+				sh.OldestRemoval = max(sh.OldestRemoval, f.oldest)
+				s.Shares[id] = sh
+				s.RemovalsPending += f.pending
+				s.OldestRemoval = max(s.OldestRemoval, f.oldest)
+			}
 		}
 	}
 }

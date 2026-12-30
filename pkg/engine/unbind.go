@@ -50,6 +50,11 @@ func (e *Engine) Unbind(ctx context.Context, id entity.ShareID, keepHolds bool) 
 	if err := b.gc.removals.joinRunning(ctx, id); err != nil {
 		return err
 	}
+
+	if err := b.gc.queue.joinRemovals(ctx, b); err != nil {
+		return err
+	}
+
 	e.forgetShare(id) // its clones are done; their files may change where this node does not see it
 	return nil
 }
@@ -141,8 +146,6 @@ func (e *Engine) Drop(ctx context.Context, id entity.ShareID, tag journal.ShareT
 			return err
 		}
 
-		b.gc.queue.drop(b)
-
 		// A close that failed may have left the handle open, as the
 		// journal's does, or closed it: a retry's close then answers
 		// ErrClosed, which is a closed handle.
@@ -163,8 +166,9 @@ func (e *Engine) Drop(ctx context.Context, id entity.ShareID, tag journal.ShareT
 }
 
 // endShareWork ends what the share still has in the engine's loops: its
-// removal items, and its files in the group commit, whose batch in flight it
-// waits for. It records the files on b, so a retry finds them.
+// removal items, its entries in the journal's work scheduler, whose removal
+// runs it waits for, and its files in the group commit, whose batch in flight
+// it waits for. It records the files on b, so a retry finds them.
 func (e *Engine) endShareWork(ctx context.Context, b *binding) error {
 	l := b.gc.removals
 
@@ -176,6 +180,14 @@ func (e *Engine) endShareWork(ctx context.Context, b *binding) error {
 	if err := l.joinRunning(ctx, b.share.ID); err != nil {
 		return err
 	}
+
+	b.gc.queue.drop(b)
+
+	if err := b.gc.queue.joinRemovals(ctx, b); err != nil {
+		return err
+	}
+
+	b.gc.queue.dropRemovals(b)
 
 	files, err := b.gc.takeDue(ctx, b.share.ID)
 	b.files = append(b.files, files...)

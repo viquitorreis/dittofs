@@ -734,10 +734,10 @@ func (e *Engine) clonePhase2(c *cloneRun, r *removal) *loopItem {
 }
 
 // finish ends r after its phase 1 committed: the guard released, the
-// journal settled through it, and its phase 2 posted to its journal's loop.
+// journal settled through it, and its phase 2 posted to its journal's queue.
 func (e *Engine) finish(r *removal) {
 	e.release(r, true)
-	r.b.gc.removals.enqueue(e.phase2(r))
+	r.b.gc.queue.addRemoval(r)
 }
 
 // retryLater hands r's phase 1, which its call could not commit, to its

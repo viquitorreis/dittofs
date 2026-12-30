@@ -8,7 +8,6 @@ import (
 	"iter"
 	"log/slog"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -57,8 +56,15 @@ func (g *batchLog) tracer(
 	_ ...slog.Attr,
 ) (context.Context, func(error)) {
 	return ctx, func(error) {
-		if name == batchSpan {
-			g.ended <- struct{}{}
+		if name != batchSpan {
+			return
+		}
+
+		// A run posted again without end fills the log: it must not block
+		// there, or the stop waits for it and the failing test says nothing.
+		select {
+		case g.ended <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -99,6 +105,7 @@ type startContent struct {
 	resumes   map[entity.FileID]int
 	prunes    map[entity.FileID][]entity.JournalVersion
 	listed    []entity.ShareID
+	stepAt    int   // the Resume call of a file, from 1, that answers progress and an error
 	frozen    bool  // Resume and PruneRemovals answer an error and count nothing
 	failPrune int   // the next PruneRemovals calls answer pruneErr, leaving the store as it was
 	pruneErr  error // what a failing PruneRemovals answers; errPruneFailed when nil
@@ -148,10 +155,15 @@ func (c *startContent) Resume(
 		c.resumes[file]--
 	}
 
+	step := c.resumes[file] == c.stepAt
 	c.mu.Unlock()
 
 	if frozen {
 		return false, errFrozen
+	}
+
+	if step {
+		return true, errStepped
 	}
 
 	return c.Content.Resume(ctx, share, file)
@@ -210,6 +222,7 @@ func (c *startContent) PruneRemovals(
 var (
 	errFrozen      = errors.New("the test froze the content view")
 	errPruneFailed = errors.New("an injected prune failure")
+	errStepped     = errors.New("an injected failure after a batch that advanced")
 )
 
 // freeze makes the engine's phase 2 and prune fail without touching the store,
@@ -1015,26 +1028,28 @@ func TestARefusedDeviceListsNoRemovals(t *testing.T) {
 	}
 }
 
-// retryUntilBatch moves the engine's clock past the loop's backoff, again and
-// again, until the loop runs one more item. The loop sets an item's backoff
-// as it puts it back, so a move that came first is outrun by the next.
+// retryUntilBatch waits until the removals left are all in backoff, then moves
+// the engine's clock past a first failure's, 2 s at most, and waits for the
+// batch that runs.
 func (r *rig) retryUntilBatch(t *testing.T) {
 	t.Helper()
 
-	const attempts = 1_000_000
+	eventually(t, "the removals wait on their backoff", func() bool {
+		return r.e.LoopParked(r.one.ID)
+	})
+	r.clock.Advance(2 * time.Second)
+	// The scheduler may arm its timer after the clock moved; LoopSteps has it
+	// look at the clock again.
+	eventually(t, "a batch ran again", func() bool {
+		r.e.LoopSteps(r.one.ID)
 
-	for range attempts {
 		select {
 		case <-r.gate.ended:
-			return
+			return true
 		default:
+			return false
 		}
-
-		r.clock.Advance(time.Second)
-		runtime.Gosched()
-	}
-
-	t.Fatal("the loop never ran the item again")
+	})
 }
 
 // A prune that fails does not fail Start, which has already answered; the

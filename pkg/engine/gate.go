@@ -29,6 +29,9 @@ const (
 	whatWorkInFlight = "work in flight"
 	whatRemovalBatch = "a removal batch"
 	whatGroupBatch   = "a group commit batch"
+
+	// What a clone waits for before its journal step.
+	whatFileRemovals = "the removals of the clone's destination"
 )
 
 // enter admits one unit, and reports false once the gate is shut. A single

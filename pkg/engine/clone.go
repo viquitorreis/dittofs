@@ -738,14 +738,22 @@ func (e *Engine) narrow(ctx context.Context, c *cloneRun, off, n int64, held []j
 }
 
 // runClone is the clone from its journal step on, on its own goroutine under
-// the destination journal's loop context: the destination's guard, a batch in
-// flight on it waited out, CloneTarget with the clone's operation in the
-// entry, then what attempt runs. A failure before CloneTarget changes nothing
-// and fails the clone; from CloneTarget on it never fails: what attempt
-// cannot finish, the loop retries, the guard held.
+// the destination journal's loop context: a run of the destination's removals
+// in flight waited out, the destination's guard, a batch in flight on it
+// waited out, CloneTarget with the clone's operation in the entry, then what
+// attempt runs. A failure before CloneTarget changes nothing and fails the
+// clone; from CloneTarget on it never fails: what attempt cannot finish, the
+// loop retries, the guard held.
 func (e *Engine) runClone(c *cloneRun) {
 	ctx := c.db.gc.removals.ctx
-	r, err := e.begin(ctx, c.db, c.dst, entity.RemoveClone, c.rd.Extent)
+
+	var r *removal
+
+	err := e.awaitResume(ctx, c.dst)
+	if err == nil {
+		r, err = e.begin(ctx, c.db, c.dst, entity.RemoveClone, c.rd.Extent)
+	}
+
 	if err == nil {
 		dx := journal.Extent{Off: c.spec.DstOff, Len: c.spec.Len}
 		// The removal loop's step answers no caller, so a capacity refusal is

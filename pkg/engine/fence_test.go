@@ -465,16 +465,18 @@ func TestSelfFenceCountsAnAdvancedPhase2AsACommit(t *testing.T) {
 	eventually(t, "a failed phase 2 run", func() bool { return runs()["error"] > 0 })
 	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
 	u.clock.Advance(20 * time.Second)
-	eventually(t, "a second failed phase 2 run", func() bool { return runs()["error"] > 1 })
-	// The next run, a second on, commits its first batch and fails its second.
+	eventually(t, "a second failed phase 2 run, in backoff", func() bool {
+		return u.e.LoopParked(u.share.ID) && runs()["error"] > 1
+	})
+	// The next run, within 4 s, commits its first batch and fails its second.
 	u.fault(t, removalSet(2, 0, errInjected))
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
-	u.clock.Advance(time.Second)
-	eventually(t, "an advanced phase 2 run", func() bool { return runs()["advanced"] == 1 })
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
+	u.clock.Advance(4 * time.Second)
+	eventually(t, "an advanced phase 2 run, then one in backoff", func() bool {
+		return u.e.LoopParked(u.share.ID) && runs()["advanced"] == 1
+	})
 	u.clock.Advance(29 * time.Second)
 	if c, ok := u.nodeFenced(); ok {
-		t.Fatalf("fenced 29 s after a phase 2 run committed a batch, 50 s after the truncate: %v", c)
+		t.Fatalf("fenced 29 s after a run committed a batch, 53 s after the truncate: %v", c)
 	}
 	u.clock.Advance(2 * time.Second)
 	if _, ok := u.nodeFenced(); !ok {
@@ -1250,16 +1252,18 @@ func TestSelfFenceCountsAPhase2ThatCommitsEveryBatchAsACommit(t *testing.T) {
 	eventually(t, "a failed phase 2 run", func() bool { return runs()["error"] > 0 })
 	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
 	u.clock.Advance(20 * time.Second)
-	eventually(t, "a second failed phase 2 run", func() bool { return runs()["error"] > 1 })
-	// The next run, a second on, commits every batch; its prune fails at the store.
+	eventually(t, "a second failed phase 2 run, in backoff", func() bool {
+		return u.e.LoopParked(u.share.ID) && runs()["error"] > 1
+	})
+	// The next run, within 4 s, commits every batch; its prune fails at the store.
 	u.fault(t, sim.Rule{Op: kvtest.OpDelete, Key: "F‖*‖rm‖*", Action: sim.FaultAction{Err: syscall.ENOSPC}})
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
-	u.clock.Advance(time.Second)
-	eventually(t, "an advanced phase 2 run", func() bool { return runs()["advanced"] == 1 })
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
+	u.clock.Advance(4 * time.Second)
+	eventually(t, "an advanced phase 2 run, then one in backoff", func() bool {
+		return u.e.LoopParked(u.share.ID) && runs()["advanced"] == 1
+	})
 	u.clock.Advance(29 * time.Second)
 	if c, ok := u.nodeFenced(); ok {
-		t.Fatalf("fenced 29 s after a Resume committed every batch, 50 s after the truncate: %v", c)
+		t.Fatalf("fenced 29 s after a Resume committed every batch, 53 s after the truncate: %v", c)
 	}
 	u.clock.Advance(2 * time.Second)
 	if _, ok := u.nodeFenced(); !ok {

@@ -116,6 +116,7 @@ type starterConfig struct {
 	store    metadatatest.Opener
 	fresh    bool
 	open     bool // holds clones in a real open-state table, as withOpenState asks
+	removals int  // the removal source's total, zero for the production one
 }
 
 // starterOption is one thing a test asks of newStarter.
@@ -140,6 +141,14 @@ func withStore(open metadatatest.Opener) starterOption {
 func freshJournals() starterOption {
 	return func(c *starterConfig) {
 		c.fresh = true
+	}
+}
+
+// withRemovalTotal gives the first engine room for n files with removals,
+// which the shares of its journal split.
+func withRemovalTotal(n int) starterOption {
+	return func(c *starterConfig) {
+		c.removals = n
 	}
 }
 
@@ -261,6 +270,7 @@ func newStarter(t *testing.T, opts ...starterOption) *starter {
 	}
 
 	t.Cleanup(e.CloseGroupCommits)
+	e.SetWorkTotals(0, c.removals)
 
 	if !c.noApply {
 		if err := e.Apply(enginetest.Settings); err != nil {

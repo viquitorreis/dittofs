@@ -47,8 +47,8 @@ const (
 	carverMax = 4 * (256 << 10)
 	// pageSize is a small extent inside one chunk: a page.
 	pageSize = 4096
-	// removalBackoff is the removal loop's wait before it runs an unfinished
-	// item again.
+	// removalBackoff is the removal queue's shortest wait before it runs a
+	// failed removal again; the wait doubles at each failure.
 	removalBackoff = time.Second
 	// listPage is the names one list of the remote store asks for.
 	listPage = 1000
@@ -470,7 +470,7 @@ func TestRFC8A_TransferSurvivesARemoval(t *testing.T) {
 			}
 			retry, err := f.E.Delete(t.Context(), f.Share.ID, id)
 			if err == nil && retry != nil {
-				return errors.New("the release is pending on the removal loop, want it finished in the call")
+				return errors.New("the release is pending on the removal queue, want it finished in the call")
 			}
 			return err
 		}, nil},
@@ -814,7 +814,7 @@ func announce[T any](ch chan T, v T) {
 // awaitRetry waits for the retry of a put whose reply was lost, advancing the
 // fixture's clock by the offload retry's minimum backoff whenever a timer is
 // pending, so the syncer's backoff, measured on that clock and at most the
-// retry's maximum, ends. Other pending timers, the removal loop's, group
+// retry's maximum, ends. Other pending timers, the removal queue's, group
 // commit's and the age tick's, move with it, which these rows do not mind.
 func awaitRetry(t *testing.T, f *enginetest.Fixture, retried <-chan remote.Name) remote.Name {
 	t.Helper()
@@ -1100,8 +1100,8 @@ func refsFrom(t *testing.T, f *enginetest.Fixture, id entity.FileID, off int64) 
 
 // refsGone waits until no ref record of file id starts at or past off: a
 // removal masks the refs at once and its second phase drops their keys on the
-// removal loop after the call returns, advancing the clock so an item retried
-// after the loop's backoff runs. Polling the store's keys is waiting on
+// removal queue after the call returns, advancing the clock so an item retried
+// after the queue's backoff runs. Polling the store's keys is waiting on
 // that condition; the row fails naming the refs left once the backstop
 // passes.
 func refsGone(t *testing.T, f *enginetest.Fixture, id entity.FileID, off int64) {
@@ -1111,7 +1111,7 @@ func refsGone(t *testing.T, f *enginetest.Fixture, id entity.FileID, off int64) 
 		if len(got) == 0 {
 			return
 		}
-		// A phase-2 item that did not finish waits out the loop's backoff on
+		// A phase-2 item that did not finish waits out the queue's backoff on
 		// the fixture's clock.
 		f.Clock.Advance(removalBackoff)
 		if time.Now().After(deadline) {

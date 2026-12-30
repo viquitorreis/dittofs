@@ -543,7 +543,7 @@ func (f *Fixture) HoldBatches() {
 	f.batches.Store(&batchHold{release: make(chan struct{}), held: make(chan struct{})})
 }
 
-// HoldBetweenBatches holds the removal loop after the first batch of the next
+// HoldBetweenBatches holds the removal queue after the first batch of the next
 // clone's phase 2 has committed and before the second starts, until release
 // is called; entered is closed once the first batch has committed. It holds
 // one batch boundary only, after any hold HoldBatches set is released. Like
@@ -585,7 +585,7 @@ func (f *Fixture) WaitBatches(n int) {
 		select {
 		case <-f.ended:
 		case <-f.t.Context().Done():
-			f.t.Fatal("fixture: the removal loop ran fewer batches than the test waited for")
+			f.t.Fatal("fixture: the removal queue ran fewer batches than the test waited for")
 		}
 	}
 }

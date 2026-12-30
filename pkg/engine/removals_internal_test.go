@@ -429,3 +429,62 @@ func TestByShareCountsAPutBackItemOnce(t *testing.T) {
 		t.Errorf("after finish byShare counts %d, want 1", got)
 	}
 }
+
+// unwatched is a watched loop nothing watches.
+type unwatched struct{}
+
+func (unwatched) Turn() {
+}
+
+func (unwatched) Idle() {
+}
+
+func (unwatched) Close() {
+}
+
+// The removals of an index longer than the queue's total take no more memory
+// than the total, before their share is a tenant too: those past it are
+// counted, and left to the store.
+func TestAnIndexPastTheQueuesTotalIsCountedNotKept(t *testing.T) {
+	const total = 2
+
+	e := &Engine{d: Deps{
+		Clock: sim.NewTestClock(time.Unix(0, 0)),
+		Watch: func(string) Loop {
+			return unwatched{}
+		},
+	}}
+	e.workTotals[removalWork] = total
+
+	q := newJournalQueue(e, "dir")
+	defer func() {
+		_ = q.sched.Stop(context.Background())
+	}()
+
+	b := &binding{share: Share{
+		ID:    entity.NewShareID(),
+		Shard: 1,
+	}}
+
+	for i := range total + 1 {
+		q.removals.found(b, entity.UnfinishedRemoval{
+			File:    entity.NewFileID(),
+			Version: entity.VersionOf(uint64(i + 1)),
+		}, nil)
+	}
+
+	// Done and past the total too: nothing is left to do for it.
+	q.removals.found(b, entity.UnfinishedRemoval{
+		File:    entity.NewFileID(),
+		Version: entity.VersionOf(total + 2),
+		Removal: entity.Removal{Done: true},
+	}, nil)
+
+	if got := len(q.removals.lists); got != total {
+		t.Errorf("%d files listed, want the source's total of %d", got, total)
+	}
+
+	if got := q.removalFiguresOf()[b.share.ID].pending; got != total+1 {
+		t.Errorf("%d removals pending, want the %d not done", got, total+1)
+	}
+}
