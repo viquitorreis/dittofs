@@ -41,7 +41,7 @@ type binding struct {
 	gc          *groupCommit // the group commit of j
 	removed     bool
 	gate        gate
-	files       []entity.FileID // the files Drop took off the loops and has not settled
+	files       []entity.FileID // the files Drop took off the lists and has not settled
 	seq         uint64          // the order bindings were made in, which Close undoes in reverse
 	refusals    refusalLimiter  // when a refused write of this share is logged
 	// flow is the share's syncer flow, which carved reads fetch through; nil

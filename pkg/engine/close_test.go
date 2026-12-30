@@ -125,6 +125,8 @@ func reached(t *testing.T, fired <-chan struct{}, closed <-chan error) {
 	case <-fired:
 	case err := <-closed:
 		t.Fatalf("Close returned %v before it had to wait", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait was never reached")
 	}
 }
 
@@ -147,12 +149,17 @@ func stays(t *testing.T, closed <-chan error, ev *events) {
 }
 
 // cloneEnded waits for a clone's answer, which Close's stop of the removal
-// loop the clone runs under makes ErrUnavailable.
+// runs the clone runs in makes ErrUnavailable.
 func cloneEnded(t *testing.T, answer <-chan error) {
 	t.Helper()
 
-	if err := <-answer; !unavailable(err) {
-		t.Errorf("Clone = %v, want ErrUnavailable: the stop ended its loop", err)
+	select {
+	case err := <-answer:
+		if !unavailable(err) {
+			t.Errorf("Clone = %v, want ErrUnavailable: the stop ended its runs", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Clone got no answer: the stop left it unended")
 	}
 }
 
@@ -731,7 +738,7 @@ func TestACloseWithA120sDeadlineKeepsWaitingPastTheDefault(t *testing.T) {
 
 	defer cancel()
 
-	waiting := joinOf(u.e, "a removal loop")
+	waiting := joinOf(u.e, "the work queue")
 	closed := closing(u.e, ctx)
 
 	reached(t, waiting, closed)
@@ -749,8 +756,8 @@ func TestACloseWithA120sDeadlineKeepsWaitingPastTheDefault(t *testing.T) {
 }
 
 // A removal batch held when a Close whose deadline passed begins: it gives up
-// at the loop's join and leaves the handle and the journal open, and a later
-// Close joins the loop again before it closes anything. This twin runs over
+// at the queue's join and leaves the handle and the journal open, and a later
+// Close joins the queue again before it closes anything. This twin runs over
 // the real store; the bubble twin is in close_bubble_test.go.
 func TestACloseHeldInARemovalBatchPastTheDeadlineOverTheRealStore(t *testing.T) {
 	u := newUnit(t)
@@ -767,7 +774,7 @@ func TestACloseHeldInARemovalBatchPastTheDeadlineOverTheRealStore(t *testing.T) 
 	var joins atomic.Int32
 
 	u.e.OnJoining(func(what string) {
-		if what == "a removal loop" && joins.Add(1) == 2 {
+		if what == "the work queue" && joins.Add(1) == 2 {
 			h.openSecond()
 		}
 	})
@@ -783,8 +790,8 @@ func TestACloseHeldInARemovalBatchPastTheDeadlineOverTheRealStore(t *testing.T) 
 	defer cancel()
 
 	err := u.e.Close(past)
-	if !unavailable(err) || !strings.Contains(err.Error(), "removal loop") {
-		t.Errorf("Close = %v, want ErrUnavailable naming the removal loop", err)
+	if !unavailable(err) || !strings.Contains(err.Error(), "the work queue") {
+		t.Errorf("Close = %v, want ErrUnavailable naming the work queue", err)
 	}
 
 	if got := u.ev.list(); len(got) != 0 {
@@ -825,7 +832,7 @@ func TestACloseWithNoDeadlineGivesUpAtThirtySecondsOverTheRealStore(t *testing.T
 
 	t.Run("29 s is still waiting", func(t *testing.T) {
 		u, h := hold(t)
-		waiting := joinOf(u.e, "a removal loop")
+		waiting := joinOf(u.e, "the work queue")
 		closed := closing(u.e, context.Background())
 
 		reached(t, waiting, closed)
@@ -844,7 +851,7 @@ func TestACloseWithNoDeadlineGivesUpAtThirtySecondsOverTheRealStore(t *testing.T
 
 	t.Run("30 s is the bound", func(t *testing.T) {
 		u, h := hold(t)
-		waiting := joinOf(u.e, "a removal loop")
+		waiting := joinOf(u.e, "the work queue")
 		closed := closing(u.e, context.Background())
 
 		reached(t, waiting, closed)
@@ -905,6 +912,10 @@ func TestCloseJoinsACloneGoroutineThatIgnoresItsContext(t *testing.T) {
 
 		if err := <-closed; err != nil {
 			t.Errorf("Close = %v, want nil", err)
+		}
+
+		if !u.e.GuardHeld(dst) {
+			t.Error("the clone cut short freed its destination's guard, want it kept")
 		}
 
 		want := []string{handleClose(u.share), "journal close"}
@@ -1009,7 +1020,7 @@ func closeOverAHeldBatch(t *testing.T, readOnly bool) {
 func TestACleanCloseNeverForgetsAndLeavesNothingToReapply(t *testing.T) {
 	r := newRig(t)
 	r.begin(t)
-	r.run() // the rig holds the removal loop until run, and Close joins it
+	r.run() // the rig holds the removal runs until run, and Close joins it
 
 	ctx := t.Context()
 	_, f := r.newFile(t, "a")
@@ -1068,7 +1079,7 @@ func TestACleanCloseNeverForgetsAndLeavesNothingToReapply(t *testing.T) {
 func TestACloseCutsAReleasesRetryWithUnavailableAndLeavesTheMarker(t *testing.T) {
 	r := newRig(t)
 	r.begin(t)
-	r.run() // the rig holds the removal loop until run, and Close joins it
+	r.run() // the rig holds the removal runs until run, and Close joins it
 
 	ctx := t.Context()
 	res := enginetest.NewReservations(t)
@@ -1213,7 +1224,7 @@ func spyLifecycle(sl *startLifecycle) func(*engine.Deps) {
 	}
 }
 
-// A version drawn by loop work while Close joins it wakes the raise, which
+// A version drawn by a removal run while Close joins it wakes the raise, which
 // must run on a live context and be cancelled and joined only afterwards:
 // the last group commit is held until the raise's store call is entered, so a
 // raise cancelled before the work queue stops shows as a call on a cancelled
@@ -1477,7 +1488,7 @@ func TestAFailedBindDuringCloseWakesARaiseThatCloseJoins(t *testing.T) {
 // engineStacks are the frames of the goroutines the engine runs in the
 // background.
 var engineStacks = []string{
-	"(*removalLoop).run",
+	"workqueue.(*Scheduler)",
 	"(*groupCommit).run",
 	"(*Engine).raiseLoop",
 	"(*Engine).runClone",
@@ -1501,7 +1512,7 @@ func background() []string {
 }
 
 // Every kind of background work the engine runs, once run, is gone when Close
-// returns: no loop, group commit, raise or clone goroutine is left.
+// returns: no removal run, group commit, raise or clone goroutine is left.
 func TestCloseLeavesNoGoroutineAfterEveryKindOfBackgroundWork(t *testing.T) {
 	u := clonedUnit(t)
 
@@ -1541,8 +1552,8 @@ func TestCloseLeavesNoGoroutineAfterEveryKindOfBackgroundWork(t *testing.T) {
 }
 
 // A source's Release that keeps failing after the clone was answered does not
-// hold Close: the loop is stopped at once, and the one Release attempt the
-// loop's end makes (under its own bounded context) is the last. Close returns
+// hold Close: the queue is stopped at once, and the one Release attempt the
+// clone's end makes (under its own bounded context) is the last. Close returns
 // nil and the clone goroutine is gone. The store
 // recovers after 50 attempts only so that a retry that never ends cannot hang
 // the test.
@@ -1594,7 +1605,7 @@ func TestCloseDoesNotWaitBehindAFailingReleaseOfACloneSource(t *testing.T) {
 
 	<-first
 
-	waiting := joinOf(u.e, "a removal loop")
+	waiting := joinOf(u.e, "the work queue")
 	closed := closing(u.e, context.Background())
 
 	reached(t, waiting, closed)
@@ -1604,8 +1615,8 @@ func TestCloseDoesNotWaitBehindAFailingReleaseOfACloneSource(t *testing.T) {
 		t.Errorf("Close = %v, want nil", err)
 	}
 
-	// The first attempt, which the loop was in when Close began, and the one
-	// the loop's end makes.
+	// The first attempt, which a run was in when Close began, and the one
+	// the clone's end makes.
 	if n := tries.Load(); n != 2 {
 		t.Errorf("%d Release attempts when Close returned, want 2", n)
 	}
@@ -1630,7 +1641,7 @@ func TestCloseDoesNotWaitBehindAFailingReleaseOfACloneSource(t *testing.T) {
 func TestCloseOfAReadOnlyJournalLeavesItsPendingExistenceToTheNextStart(t *testing.T) {
 	r := newRig(t)
 	r.begin(t)
-	r.run() // the rig holds the removal loop until run, and Close joins it
+	r.run() // the rig holds the removal runs until run, and Close joins it
 
 	ctx := t.Context()
 	opts := engine.WriteOpts{Done: func() {}}

@@ -31,7 +31,7 @@ func TestEngineHoldsTakesAndReleasesAClonesHold(t *testing.T) {
 	if err != nil || rerr != nil || len(got) != 1 || got[0].ID != id {
 		t.Fatalf("Hold: got open %d, %v, stored %+v (%v); want the source's one durable open", id, err, got, rerr)
 	}
-	if _, err := w.fs.Store.Content().Resume(ctx, clone.Share, clone.Dst); err != nil {
+	if _, err := w.fs.Store.Content().Resume(ctx, clone.Share, clone.Dst, clone.AsOf); err != nil {
 		t.Fatalf("run the clone to its last batch: %v", err)
 	}
 	if err := h.Release(ctx, id); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -184,7 +185,7 @@ func TestFenceCauseOfAOneShot(t *testing.T) {
 
 // probe is the store failing behind the fenced views: each write
 // transaction records the count the fence holds outstanding while it runs,
-// and fails with errStoreDown.
+// and fails with errStoreDown, as a listing does.
 //
 // decision: the probe fails every call on cue and embeds no store, since the
 // engine's import rule keeps the store out of its internal tests. Its
@@ -220,7 +221,22 @@ type probeContent struct {
 	*probe
 }
 
-func (c probeContent) Resume(context.Context, entity.ShareID, entity.FileID) (bool, error) {
+func (c probeContent) UnfinishedRemovals(
+	context.Context,
+	entity.ShareID,
+	uint64,
+) iter.Seq2[metadata.UnfinishedRemoval, error] {
+	return func(yield func(metadata.UnfinishedRemoval, error) bool) {
+		yield(metadata.UnfinishedRemoval{}, c.call())
+	}
+}
+
+func (c probeContent) Resume(
+	context.Context,
+	entity.ShareID,
+	entity.FileID,
+	entity.JournalVersion,
+) (bool, error) {
 	return false, c.call()
 }
 
@@ -263,7 +279,12 @@ var fencedCalls = map[string]func(ctx context.Context, p *probe) error{
 		return fencedExistence{probeExistence{probe: p}, p.f}.Clone(ctx, metadata.CloneOp{}, nil)
 	},
 	"Content.Resume": func(ctx context.Context, p *probe) error {
-		_, err := fencedContent{probeContent{probe: p}, p.f}.Resume(ctx, entity.ShareID{}, entity.FileID{})
+		_, err := fencedContent{probeContent{probe: p}, p.f}.Resume(
+			ctx,
+			entity.ShareID{},
+			entity.FileID{},
+			entity.JournalVersion{},
+		)
 		return err
 	},
 	"Content.PruneRemovals": func(ctx context.Context, p *probe) error {
@@ -320,6 +341,8 @@ func TestFenceNotFailingOnACallsOwnError(t *testing.T) {
 		"conflict":          metadata.ErrConflict,
 		"refused":           refused,
 		"stale":             entity.ErrStale,
+		"clone not held":    entity.ErrCloneNotHeld,
+		"clone not done":    entity.ErrDelay,
 		"open gen moved":    metadata.ErrOpenGenMoved,
 		"context cancelled": context.Canceled,
 	} {
@@ -332,6 +355,50 @@ func TestFenceNotFailingOnACallsOwnError(t *testing.T) {
 			f.end(owner, fmt.Errorf("wrapped: %w", err))
 			if n := f.failing.Load(); n != 0 {
 				t.Errorf("%d owners failing after the latest attempt's own error, want 0", n)
+			}
+		})
+	}
+}
+
+// A file refused for a clone not done, which can last until a restart, never
+// fences the node, plain or wrapped, and its refusal ends its own failure at
+// the store alone: another file still failing there fences.
+func TestAFileBehindACloneNeverFencesTheNode(t *testing.T) {
+	for name, err := range map[string]error{
+		"plain":   entity.ErrDelay,
+		"wrapped": fmt.Errorf("phase 1: %w", entity.ErrDelay),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, clock := newClockFence()
+			owner := withRetryingOwner(context.Background())
+			behind, other := entity.NewFileID(), entity.NewFileID()
+			attempt := func(file entity.FileID, err error) {
+				f.begin()
+				f.end(owner, err, file)
+			}
+
+			for range 3 {
+				attempt(behind, err)
+				clock.Advance(fenceAfter)
+
+				if f.holds() {
+					t.Fatal("the node fenced on a file refused for a clone not done")
+				}
+			}
+
+			attempt(behind, errStoreDown)
+			attempt(other, errStoreDown)
+			attempt(behind, err)
+			clock.Advance(fenceAfter)
+
+			if !f.holds() {
+				t.Error("the node did not fence with another file failing at the store")
+			}
+
+			attempt(other, err)
+
+			if f.holds() {
+				t.Error("the node still fences once no file fails at the store")
 			}
 		})
 	}

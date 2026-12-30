@@ -376,11 +376,15 @@ func (q *journalQueue) addTo(i int, shard entity.ShardID, s *queueShare) error {
 
 	if s.dropped {
 		q.sched.CancelTenant(q.sources[i].id, tenantOf(shard))
+		q.removals.sweep()
 
 		return nil
 	}
 
 	if err != nil {
+		// The room was shrunk for the tenant while its Rebuild ran.
+		q.removals.sweep()
+
 		return err
 	}
 
@@ -389,6 +393,8 @@ func (q *journalQueue) addTo(i int, shard entity.ShardID, s *queueShare) error {
 	if i == removalWork {
 		q.removals.admit(shard)
 	}
+
+	q.removals.sweep()
 
 	return q.resend(i, shard, s)
 }
@@ -425,6 +431,8 @@ func (q *journalQueue) resend(i int, shard entity.ShardID, s *queueShare) error 
 	}
 
 	s.sent[i] = t
+
+	q.removals.sweep()
 
 	return nil
 }
@@ -514,6 +522,7 @@ func (q *journalQueue) drop(b *binding) {
 		q.sched.CancelTenant(src.id, tenantOf(shard))
 	}
 
+	q.removals.sweep()
 	q.mu.Unlock()
 	q.wakeTick()
 
@@ -862,7 +871,9 @@ func (q *journalQueue) stop(b *stopBound) string {
 		return whatWorkQueue
 	}
 
-	q.removals.endAll()
+	if !q.removals.endAll(b) {
+		return whatWorkQueue
+	}
 
 	// The dispatcher that reported the loop is gone: once the tick ends, an open
 	// loop would fail liveness for a slow last group commit.
@@ -1081,11 +1092,8 @@ func (r *removalSource) Rebuild(
 	return r.q.removals.rebuild(ctx, b, post)
 }
 
-// Run runs the removals of each item's file that phase 1 committed.
-//
-// decision: a phase 1 to retry, a clone and a release that waits behind one
-// hold what only memory knows, and stay on the journal's removal loop beside
-// this source. The loop goes once the lists carry them too.
+// Run runs what each item's file has left: the work only memory knows, then the
+// removals whose phase 1 committed.
 func (r *removalSource) Run(
 	ctx context.Context,
 	batch []workqueue.Item,
@@ -1097,6 +1105,7 @@ func (r *removalSource) Run(
 		done(n, workqueue.Result{
 			Outcome: r.q.removals.run(ctx, it.Key),
 		})
+		r.q.removals.after(it.Key)
 	}
 }
 

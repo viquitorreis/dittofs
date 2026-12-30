@@ -478,11 +478,11 @@ func TestCloseTakesBackTheCloneALateAttachRebuilt(t *testing.T) {
 		}
 	})
 
-	// The rig's removal loop, not started yet, holds Close past its closed
+	// The rig's removal runs, held until run, hold Close past its closed
 	// state and short of cancelling the retry. A retried open let go before
 	// Close began would attach, and Close leaves the guard of an attached
 	// clone it cut short held, for the next start to rebuild.
-	waiting := joinOf(m.e, "a removal loop")
+	waiting := joinOf(m.e, "the work queue")
 	closed := closing(m.e, t.Context())
 
 	reached(t, waiting, closed)

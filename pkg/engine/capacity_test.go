@@ -187,7 +187,7 @@ func TestEachSiteAnswersByTheTable(t *testing.T) {
 				failIfWaits(t, u.e, cancel)
 
 				if s.call == enginetest.CallCloneTarget {
-					// The clone runs on the loop's context, which a test cannot cancel:
+					// The clone runs on the queue's context, which a test cannot cancel:
 					// a wait there ends by clearing the refusal and waking it.
 					u.e.OnRefused(func() {
 						t.Error("the call waited for the raise")
@@ -650,8 +650,8 @@ func TestAnUnknownLimitIsRetryLaterAndLoggedOnce(t *testing.T) {
 	}
 }
 
-// A clone retried by the removal loop meets a refusal by the version limit at
-// its second reservation: the loop does not wait for the raise, nor count the
+// A clone retried by the removal runs meets a refusal by the version limit at
+// its second reservation: the run does not wait for the raise, nor count the
 // refusal; it retries at its backoff and the clone completes.
 func TestLoopReserveRefusalIsRetriedNotWaited(t *testing.T) {
 	var logged lockedBuffer
@@ -666,8 +666,8 @@ func TestLoopReserveRefusalIsRetriedNotWaited(t *testing.T) {
 
 	u.e.OnRefused(func() {
 		waits.Add(1)
-		t.Error("the removal loop waits for the raise")
-		// The loop's context cannot be canceled by a test: wake its wait, which
+		t.Error("the removal queue waits for the raise")
+		// The queue's context cannot be canceled by a test: wake its wait, which
 		// then retries against the one-shot refusal already spent.
 		u.e.NotifyVersionLimitForTest(u.share.ID)
 	})
@@ -679,10 +679,10 @@ func TestLoopReserveRefusalIsRetriedNotWaited(t *testing.T) {
 	before := u.e.LoopSteps(u.share.ID)
 	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
 
-	// The loop's first step is the resize the journal refuses; its retry waits
-	// one backoff on the engine's clock. The loop's own step counter, not the
+	// The queue's first step is the resize the journal refuses; its retry waits
+	// one backoff on the engine's clock. The queue's own step counter, not the
 	// clock's pending timers, says when each has run: the group commit's age
-	// timer can arm in that window and is as pending as the loop's.
+	// timer can arm in that window and is as pending as the queue's.
 	for u.e.LoopSteps(u.share.ID) == before {
 		runtime.Gosched()
 	}
@@ -694,25 +694,25 @@ func TestLoopReserveRefusalIsRetriedNotWaited(t *testing.T) {
 		runtime.Gosched()
 	}
 
-	if got := <-errc; got != nil {
+	if got := u.answered(t, "the clone", errc); got != nil {
 		t.Fatalf("a clone refused once by the version limit at its resize: %v", got)
 	}
 
 	if n := waits.Load(); n != 0 {
-		t.Errorf("the loop waited for the raise %d times, want none", n)
+		t.Errorf("the queue waited for the raise %d times, want none", n)
 	}
 
 	if n := u.e.Stats().WriteRefusals; n != 0 {
-		t.Errorf("%d refusals counted, want 0: the loop's refusal answers no client", n)
+		t.Errorf("%d refusals counted, want 0: the queue's refusal answers no client", n)
 	}
 
-	// The loop's retry is logged with the table's answer, not the journal's
+	// The queue's retry is logged with the table's answer, not the journal's
 	// error (a copy past its reservation is the reservation's, and stays raw), and
 	// the refusal is not warned.
 	if !strings.Contains(logged.String(), "retry shortly: commit") ||
 		strings.Contains(logged.String(), "refused by the version limit") ||
 		strings.Contains(logged.String(), "write refused") {
-		t.Errorf("the loop's retry was logged as %q, want the table's answer, no refusal line",
+		t.Errorf("the queue's retry was logged as %q, want the table's answer, no refusal line",
 			logged.String())
 	}
 }

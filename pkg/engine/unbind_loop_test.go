@@ -2,9 +2,12 @@ package engine_test
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/engine/enginetest"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
@@ -49,6 +52,31 @@ func (u *unit) postItemOn(
 	})
 
 	return it
+}
+
+// holdRuns takes every run a journal's removal source has at once, with held
+// items of share s, so that nothing posted after them runs until release.
+func (u *unit) holdRuns(t *testing.T, s entity.ShareID) (release func()) {
+	t.Helper()
+
+	var held [engine.RemovalRuns]*loopItem
+
+	release = sync.OnceFunc(func() {
+		for _, it := range held {
+			close(it.release)
+		}
+	})
+	t.Cleanup(release)
+
+	for i := range held {
+		held[i] = u.post(s, entity.RemoveTruncate, true)
+	}
+
+	for _, it := range held {
+		within(t, "a held removal began", it.entered)
+	}
+
+	return release
 }
 
 // unbindHeldByAnItem returns a unit whose loop is running a held item of its
@@ -109,6 +137,13 @@ func TestUnbindJoinsTheBatchInFlightAndRefusesWhileItWaits(t *testing.T) {
 	}
 
 	posted := u.post(u.share.ID, entity.RemoveTruncate, false)
+
+	// Unbind has begun its wait, so it stays: a bounded wait is the assertion.
+	select {
+	case err := <-unbound:
+		t.Fatalf("Unbind = %v with a removal batch running, want it to wait", err)
+	case <-time.After(100 * time.Millisecond):
+	}
 
 	if got := posted.ran.Load(); got != 0 {
 		t.Errorf("a removal item posted during Unbind ran %d times, want 0", got)
@@ -177,6 +212,13 @@ func TestUnbindWithTenThousandPendingWritesAndARemovalItemInFlightJoinsOnlyTheIt
 		t.Fatalf("Unbind = %v with a removal item running, want it to wait", err)
 	}
 
+	// Unbind has begun its wait, so it stays: a bounded wait is the assertion.
+	select {
+	case err := <-unbound:
+		t.Fatalf("Unbind = %v with a removal item running, want it to wait", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
 	close(held.release)
 
 	if err := <-unbound; err != nil {
@@ -203,23 +245,13 @@ func TestUnbindWithTenThousandPendingWritesAndARemovalItemInFlightJoinsOnlyTheIt
 func TestAnUnboundSharesQueuedItemsAreParkedAndOnlyClonesRun(t *testing.T) {
 	u := newUnit(t)
 	other := u.bindShare(t, "other", u.share.Namespace)
-	block := u.post(other, entity.RemoveTruncate, true)
-
-	t.Cleanup(func() {
-		select {
-		case <-block.release:
-		default:
-			close(block.release)
-		}
-	})
-
-	<-block.entered
+	release := u.holdRuns(t, other)
 
 	parked := u.post(u.share.ID, entity.RemoveRelease, false)
 	clone := u.post(u.share.ID, entity.RemoveClone, false)
 
 	u.unbind(t)
-	close(block.release)
+	release()
 	<-clone.entered
 
 	if got := clone.ran.Load(); got != 1 {

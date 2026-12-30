@@ -11,16 +11,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/sim"
+	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
-// syncBuffer is a log sink safe for the loop's goroutine and the test.
+// syncBuffer is a log sink safe for the engine's goroutines and the test.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -38,257 +38,241 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// scripted runs a loop over a test clock with one item answering answers in
-// turn, and returns a step that advances the clock by one backoff and waits
-// until the item has run once more and is back on the loop, or finished.
-func scripted(t *testing.T, answers ...answer) (l *removalLoop, f entity.FileID, step func(), log *syncBuffer) {
+// newListQueue is a journal's queue over a test clock, logging to log. Its
+// scheduler starts only when a test starts it, so a test runs a file itself.
+func newListQueue(t *testing.T, clock *sim.TestClock, log *syncBuffer) *journalQueue {
 	t.Helper()
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	log = &syncBuffer{}
-	e := &Engine{d: Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(log, nil)),
-		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
-			return ctx, func(error) {}
-		}}}
-	l = newRemovalLoop(e)
-	go l.run()
+
+	e := &Engine{
+		d: Deps{
+			Clock:  clock,
+			Logger: slog.New(slog.NewTextHandler(log, nil)),
+			Tracer: func(
+				ctx context.Context,
+				_ string,
+				_ ...slog.Attr,
+			) (context.Context, func(error)) {
+				return ctx, func(error) {}
+			},
+			Watch: func(string) Loop {
+				return unwatched{}
+			},
+		},
+		fence: &fence{},
+		files: newFiles(clock),
+	}
+
+	q := newJournalQueue(e, "dir")
 
 	t.Cleanup(func() {
-		l.halt(nil)
+		_ = q.sched.Stop(context.Background())
 	})
-	f = entity.NewFileID()
-	var runs atomic.Int32
-	l.enqueue(&loopItem{b: &binding{}, f: f, kind: entity.RemoveTruncate, run: func(context.Context) answer {
-		n := runs.Add(1)
-		return answers[n-1]
-	}})
-	steps := int32(0)
-	settled := func(n int32) bool { // run n has finished and the item is back, or gone; an advance runs again at once
-		k, _ := l.pending()
-		r := runs.Load()
-		return r > n || r == n && (k == 1 || answers[n-1] == itemDone)
-	}
-	wait := func(n int32) {
-		deadline := time.Now().Add(5 * time.Second)
-		for !settled(n) {
-			if time.Now().After(deadline) {
-				t.Fatalf("the item never finished run %d", n)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
-	step = func() {
-		t.Helper()
-		steps++
-		if steps > 1 {
-			wait(steps - 1)
-			// One backoff at a time, until the run starts: the loop may arm
-			// its timer after an Advance, which that Advance then missed.
-			deadline := time.Now().Add(5 * time.Second)
-			for runs.Load() < steps {
-				if time.Now().After(deadline) {
-					t.Fatalf("the item never started run %d", steps)
-				}
-				clock.Advance(loopBackoff)
-				time.Sleep(time.Millisecond)
-			}
-		}
-		wait(steps)
-	}
-	return l, f, step, log
+
+	return q
 }
 
-// A failed item runs again once exactly its backoff has passed on the
-// loop's clock: not a nanosecond before, and with no further advance after.
-func TestAFailedItemRunsAgainAtItsBackoff(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{d: Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
-		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
-			return ctx, func(error) {}
-		}}}
-	l := newRemovalLoop(e)
-	var runs atomic.Int32
-	answers := []answer{itemRetry, itemDone}
-	l.enqueue(&loopItem{b: &binding{}, f: entity.NewFileID(), kind: entity.RemoveTruncate, run: func(context.Context) answer {
-		return answers[runs.Add(1)-1]
-	}})
-	// The loop finds the item on its first look, so the enqueue's wake would
-	// only arm a second timer: taken here, the loop arms exactly one.
-	<-l.wake
-	go l.run()
-	t.Cleanup(func() { l.halt(nil) })
-	until := func(what string, cond func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !cond() {
-			if time.Now().After(deadline) {
-				t.Fatalf("never: %s", what)
-			}
-			time.Sleep(time.Millisecond)
-		}
-	}
-	until("the failed run's item waits on the clock", func() bool {
-		n, _ := l.pending()
-		return runs.Load() == 1 && n == 1 && clock.Pending() == 1
-	})
-	clock.Advance(loopBackoff - time.Nanosecond)
-	// A timer that fired leaves the clock at once, and the run that finishes
-	// the item arms no other.
-	if n := clock.Pending(); n != 1 {
-		t.Fatalf("a nanosecond before the backoff the loop's timer fired: %d waits left, want 1", n)
-	}
-	clock.Advance(time.Nanosecond)
-	until("the item runs again at its backoff", func() bool { return runs.Load() == 2 })
+func epoch() time.Time {
+	return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 }
 
-// An item is removal_stalled after its fifth failure in a row, not its
+// owing is an obligation of b on a file of its own that run answers for.
+func owing(b *binding, run func() answer) *obligation {
+	return &obligation{
+		b:    b,
+		f:    entity.NewFileID(),
+		kind: entity.RemoveTruncate,
+		run: func(context.Context) answer {
+			return run()
+		},
+	}
+}
+
+// scripted lists one obligation answering answers in turn, and returns a step
+// that runs its file once, a second after the last run.
+func scripted(
+	t *testing.T,
+	answers ...answer,
+) (o *obligation, step func() workqueue.Outcome, log *syncBuffer) {
+	t.Helper()
+
+	clock := sim.NewTestClock(epoch())
+	log = &syncBuffer{}
+	q := newListQueue(t, clock, log)
+	b := &binding{share: Share{ID: entity.NewShareID()}}
+	runs := 0
+
+	o = owing(b, func() answer {
+		runs++
+
+		return answers[runs-1]
+	})
+	q.addObligation(o)
+
+	return o, func() workqueue.Outcome {
+		t.Helper()
+
+		clock.Advance(time.Second)
+
+		was := runs
+		out := q.removals.run(context.Background(), removalKeyOf(b, o.f))
+
+		if runs != was+1 {
+			t.Fatalf("the file's run ran its obligation %d times, want once", runs-was)
+		}
+
+		return out
+	}, log
+}
+
+// An obligation is removal_stalled after its fifth failure in a row, not its
 // fourth, and the run that finishes it clears the condition.
 func TestAnItemStallsAfterFiveFailures(t *testing.T) {
-	l, f, step, log := scripted(t, itemRetry, itemRetry, itemRetry, itemRetry, itemRetry, itemDone)
-	for range 4 {
+	o, step, log := scripted(t, itemRetry, itemRetry, itemRetry, itemRetry, itemRetry, itemDone)
+
+	for range stallAfter - 1 {
 		step()
 	}
-	if l.stalledOn(f) {
+
+	if o.stalled {
 		t.Fatal("stalled after four failures")
 	}
+
 	step()
-	if !l.stalledOn(f) {
+
+	if !o.stalled {
 		t.Fatal("not stalled after five failures")
 	}
-	// The raise says how long the failures had gone on: four backoffs at least.
+
+	// The raise says how long the failures had gone on: from the first to the
+	// fifth, a second apart.
 	m := regexp.MustCompile(`msg=removal_stalled .*duration=(\S+)`).FindStringSubmatch(log.String())
 	if m == nil {
 		t.Fatalf("no removal_stalled line with a duration: %s", log.String())
 	}
-	if d, err := time.ParseDuration(m[1]); err != nil || d < (stallAfter-1)*loopBackoff {
-		t.Errorf("removal_stalled raised with duration %s, want at least %v", m[1], (stallAfter-1)*loopBackoff)
-	}
-	step()
-	// The step returns once the finishing run has answered, and the loop logs
-	// the clearing after that, on its own goroutine: wait for the log line.
-	const cleared = "removal_stalled cleared"
-	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(log.String(), cleared); {
-		if time.Now().After(deadline) {
-			t.Fatalf("the run that finished it logged no clearing: %s", log.String())
-		}
 
-		time.Sleep(time.Millisecond)
+	want := (stallAfter - 1) * time.Second
+	if d, err := time.ParseDuration(m[1]); err != nil || d != want {
+		t.Errorf("removal_stalled raised with duration %s, want %v", m[1], want)
+	}
+
+	step()
+
+	if !strings.Contains(log.String(), "removal_stalled cleared") {
+		t.Errorf("the run that finished it logged no clearing: %s", log.String())
 	}
 }
 
-// A stalled item stays removal_stalled while its next retry runs, though the
-// run has taken it off the loop's list.
+// A stalled obligation stays removal_stalled while its next retry runs.
 func TestAStallHoldsWhileItsRetryRuns(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{d: Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
-		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
-			return ctx, func(error) {}
-		}}}
-	l := newRemovalLoop(e)
-	f := entity.NewFileID()
-	var runs atomic.Int32
-	inRetry, release := make(chan struct{}), make(chan struct{})
-	l.enqueue(&loopItem{b: &binding{}, f: f, kind: entity.RemoveTruncate, run: func(context.Context) answer {
-		if runs.Add(1) == stallAfter+1 {
-			close(inRetry)
-			<-release
-		}
+	q := newListQueue(t, sim.NewTestClock(epoch()), &syncBuffer{})
+	b := &binding{share: Share{ID: entity.NewShareID()}}
+	raised := func() bool {
+		return slices.ContainsFunc(q.e.conditions(), func(c Condition) bool {
+			return c.Name == conditionRemovalStalled
+		})
+	}
+
+	var during []bool
+
+	o := owing(b, func() answer {
+		during = append(during, raised())
+
 		return itemRetry
-	}})
-	go l.run()
-	t.Cleanup(func() { close(release); l.halt(nil) })
-	// One backoff at a time until the retry after the stall runs: the loop may
-	// arm its timer after an Advance, which that Advance then missed.
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		select {
-		case <-inRetry:
-		case <-time.After(time.Millisecond):
-			if time.Now().After(deadline) {
-				t.Fatalf("after 5 s the item ran %d times, want the retry after its stall running", runs.Load())
-			}
-			clock.Advance(loopBackoff)
-			continue
-		}
-		break
+	})
+	q.addObligation(o)
+
+	for range stallAfter + 1 {
+		q.removals.run(context.Background(), removalKeyOf(b, o.f))
 	}
-	if !l.stalledOn(f) {
-		t.Error("stalledOn is false while the stalled item's retry runs, want true until a run finishes or advances it")
-	}
-	if !slices.ContainsFunc(e.conditions(), func(c Condition) bool { return c.Name == conditionRemovalStalled }) {
-		t.Error("the removal_stalled condition is cleared while the stalled item's retry runs, want raised until a run finishes or advances it")
+
+	if want := []bool{false, false, false, false, false, true}; !slices.Equal(during, want) {
+		t.Errorf("removal_stalled as each run ran: %v, want %v", during, want)
 	}
 }
 
 // A run that advanced resets the count: four failures, an advance and four
 // more raise nothing, and a fifth failure in a row then stalls the item.
 func TestAnAdvanceResetsTheCount(t *testing.T) {
-	l, f, step, _ := scripted(t, itemRetry, itemRetry, itemRetry, itemRetry, itemAdvanced,
-		itemRetry, itemRetry, itemRetry, itemRetry, itemRetry, itemDone)
+	o, step, _ := scripted(t, itemRetry, itemRetry, itemRetry, itemRetry, itemAdvanced,
+		itemRetry, itemRetry, itemRetry, itemRetry, itemRetry)
+
 	for range 9 {
 		step()
 	}
-	if l.stalledOn(f) {
+
+	if o.stalled {
 		t.Fatal("stalled after four failures, an advance and four more")
 	}
+
 	step()
-	if !l.stalledOn(f) {
+
+	if !o.stalled {
 		t.Fatal("not stalled after five failures in a row")
 	}
 }
 
-// A run held by something outside the item counts toward no stall.
+// A run held by something outside the item counts toward no stall, and waits
+// for its backoff as a failed one does.
 func TestAnUncountedRetryLeavesTheCount(t *testing.T) {
 	answers := []answer{itemRetry, itemRetry, itemRetry, itemRetry}
 	for range 6 {
 		answers = append(answers, itemRetryUncounted)
 	}
-	l, f, step, _ := scripted(t, append(answers, itemDone)...)
-	for range 10 {
-		step()
+
+	o, step, _ := scripted(t, answers...)
+
+	for i := range answers {
+		if out := step(); out != workqueue.Retry {
+			t.Errorf("run %d answers %v, want Retry", i+1, out)
+		}
 	}
-	if l.stalledOn(f) {
+
+	if o.stalled {
 		t.Error("stalled after four counted failures and six uncounted")
 	}
 }
 
-// A share dropped while one of its items runs ends that item when its run
-// returns, rather than putting it back, and no item of the share is taken
-// after.
+// A dropped share's obligations are each ended once, with the file they name
+// given to the Drop, and one listed after is ended at once.
 func TestADroppedSharesRunningItemIsEnded(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{d: Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
-		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
-			return ctx, func(error) {}
-		}}}
-	l := newRemovalLoop(e)
-	go l.run()
+	q := newListQueue(t, sim.NewTestClock(epoch()), &syncBuffer{})
+	b := &binding{share: Share{
+		ID:    entity.NewShareID(),
+		Shard: 1,
+	}}
+	ended := 0
 
-	t.Cleanup(func() {
-		l.halt(nil)
-	})
-	s := entity.NewShareID()
-	b := &binding{share: Share{ID: s}}
-	running, finish := make(chan struct{}), make(chan struct{})
-	var ended atomic.Int32
-	l.enqueue(&loopItem{b: b, f: entity.NewFileID(), kind: entity.RemoveTruncate,
-		run: func(context.Context) answer { close(running); <-finish; return itemRetry },
-		end: func() { ended.Add(1) }})
-	<-running
-	l.dropShare(s)
-	close(finish)
-	deadline := time.Now().Add(5 * time.Second)
-	for ended.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the running item of the dropped share was never ended")
+	listed := func() *obligation {
+		o := owing(b, func() answer {
+			return itemRetry
+		})
+		o.end = func() {
+			ended++
 		}
-		time.Sleep(time.Millisecond)
+
+		return o
 	}
-	if n, _ := l.pending(); n != 0 {
-		t.Errorf("%d items left on the loop", n)
+
+	o := listed()
+	q.addObligation(o)
+	q.removals.run(context.Background(), removalKeyOf(b, o.f))
+
+	if files := q.dropRemovals(b); !slices.Equal(files, []entity.FileID{o.f}) {
+		t.Errorf("the drop answers files %v, want the one that owed, %v", files, o.f)
 	}
-	l.enqueue(&loopItem{b: b, f: entity.NewFileID(), kind: entity.RemoveTruncate,
-		run: func(context.Context) answer { return itemDone }, end: func() { ended.Add(1) }})
-	if n := ended.Load(); n != 2 {
-		t.Errorf("an item enqueued for the dropped share: ended %d times in all, want it ended at once", n)
+
+	if ended != 1 {
+		t.Errorf("the dropped share's obligation ended %d times, want once", ended)
+	}
+
+	if n := len(q.removals.lists); n != 0 {
+		t.Errorf("%d files left on the lists", n)
+	}
+
+	q.addObligation(listed())
+
+	if ended != 2 {
+		t.Errorf("an obligation listed for the dropped share: %d ends in all, want 2", ended)
 	}
 }
 
@@ -319,63 +303,101 @@ func TestPhase2RunsAreLabelledByResult(t *testing.T) {
 	}
 }
 
-// byShare counts, for each share, every item not done once: the ones on the
-// loop, the one running and the ones held back as removal_stalled, and the
-// age of the oldest by the loop's clock. A held item has no enqueue time, so
-// it counts and gives no age.
-func TestByShareCountsEveryItemOnceAndTheOldestAge(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{d: Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil))}}
-	l := newRemovalLoop(e) // never run: the test places each item itself
-	a, b := entity.NewShareID(), entity.NewShareID()
-	item := func(s entity.ShareID) *loopItem {
-		return &loopItem{b: &binding{share: Share{ID: s}}, f: entity.NewFileID(), kind: entity.RemoveTruncate}
+// The figures count, for each share, every obligation once, the ones running
+// and the ones removal_stalled included, with the age of the oldest by the
+// engine's clock.
+func TestTheFiguresCountEveryItemOnceAndTheOldestAge(t *testing.T) {
+	clock := sim.NewTestClock(epoch())
+	q := newListQueue(t, clock, &syncBuffer{})
+	a := &binding{share: Share{
+		ID:    entity.NewShareID(),
+		Shard: 1,
+	}}
+	b := &binding{share: Share{
+		ID:    entity.NewShareID(),
+		Shard: 2,
+	}}
+	failing := func() answer {
+		return itemRetry
 	}
-	l.enqueue(item(a)) // queued at 0 s: it becomes the running one
+
+	want := map[entity.ShareID]removalFigures{
+		a.share.ID: {
+			pending: 2,
+			oldest:  15 * time.Second,
+		},
+		b.share.ID: {
+			pending: 2,
+			oldest:  5 * time.Second,
+		},
+	}
+	check := func(when string) {
+		t.Helper()
+
+		if got := q.removalFiguresOf(); !maps.Equal(got, want) {
+			t.Errorf("%s the figures are %v, want %v", when, got, want)
+		}
+	}
+
+	running := owing(a, func() answer {
+		check("while one runs")
+
+		return itemAdvanced
+	})
+	stalled := owing(b, failing)
+
+	q.addObligation(running)
 	clock.Advance(10 * time.Second)
-	l.enqueue(item(a)) // queued at 10 s
-	l.enqueue(item(b)) // queued at 10 s
-	if it, _ := l.next(clock.Now()); it == nil || it.b.share.ID != a {
-		t.Fatalf("next took %+v, want share a's first item", it)
-	}
-	l.waiting(item(b), true, "held back by the test") // held back, never queued
+	q.addObligation(owing(a, failing))
+	q.addObligation(owing(b, failing))
+	q.addObligation(stalled)
 	clock.Advance(5 * time.Second)
 
-	got := l.byShare()
-	want := map[entity.ShareID]removalFigures{
-		a: {pending: 2, oldest: 15 * time.Second},
-		b: {pending: 2, oldest: 5 * time.Second},
+	for range stallAfter {
+		q.removals.run(context.Background(), removalKeyOf(b, stalled.f))
 	}
-	if !maps.Equal(got, want) {
-		t.Errorf("byShare is %v, want %v", got, want)
+
+	if !stalled.stalled {
+		t.Fatal("five failures stalled nothing")
 	}
+
+	q.removals.run(context.Background(), removalKeyOf(a, running.f))
+	check("after the run")
 }
 
 // counters fills each share's removal figures and, over every journal's
-// loop, the sum of the counts and the largest age.
-func TestCountersTotalsTheRemovalsOfEveryLoop(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{
-		d:     Deps{Clock: clock, Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil))},
-		fence: &fence{}, files: newFiles(clock),
+// lists, the sum of the counts and the largest age.
+func TestCountersTotalsTheRemovalsOfEveryJournal(t *testing.T) {
+	clock := sim.NewTestClock(epoch())
+	qa := newListQueue(t, clock, &syncBuffer{})
+	qb := newJournalQueue(qa.e, "other")
+
+	t.Cleanup(func() {
+		_ = qb.sched.Stop(context.Background())
+	})
+
+	a := &binding{
+		share: Share{ID: entity.NewShareID()},
+		gc:    &groupCommit{queue: qa},
 	}
-	la, lb := newRemovalLoop(e), newRemovalLoop(e) // never run: the test places each item itself
-	a := &binding{share: Share{ID: entity.NewShareID()}, gc: &groupCommit{removals: la}}
-	b := &binding{share: Share{ID: entity.NewShareID()}, gc: &groupCommit{removals: lb}}
-	item := func(b *binding) *loopItem {
-		return &loopItem{b: b, f: entity.NewFileID(), kind: entity.RemoveTruncate}
+	b := &binding{
+		share: Share{ID: entity.NewShareID()},
+		gc:    &groupCommit{queue: qb},
 	}
-	la.enqueue(item(a))
+
+	qa.addObligation(owing(a, nil))
 	clock.Advance(4 * time.Second)
-	la.enqueue(item(a))
-	lb.enqueue(item(b))
+	qa.addObligation(owing(a, nil))
+	qb.addObligation(owing(b, nil))
+	// Work of a's a Close cut by its bound left on the other journal.
+	qb.addObligation(owing(a, nil))
 	clock.Advance(3 * time.Second)
 
 	// One binding at a time, in both orders, as a map would not fix the order.
 	for _, order := range [][]*binding{{a, b}, {b, a}} {
 		s := Stats{Shares: map[entity.ShareID]ShareStats{}}
 		for _, x := range order {
-			e.counters(&s, bindings{x.share.ID: x})
+			qa.e.counters(&s, bindings{x.share.ID: x})
 		}
 
 		checkRemovalTotals(t, s, a, b)
@@ -385,48 +407,17 @@ func TestCountersTotalsTheRemovalsOfEveryLoop(t *testing.T) {
 func checkRemovalTotals(t *testing.T, s Stats, a, b *binding) {
 	t.Helper()
 
-	if s.RemovalsPending != 3 || s.OldestRemoval != 7*time.Second {
-		t.Errorf("Stats reads %d pending, oldest %v, want 3 and 7s", s.RemovalsPending, s.OldestRemoval)
+	if s.RemovalsPending != 4 || s.OldestRemoval != 7*time.Second {
+		t.Errorf("Stats reads %d pending, oldest %v, want 4 and 7s",
+			s.RemovalsPending, s.OldestRemoval)
 	}
-	if sh := s.Shares[a.share.ID]; sh.RemovalsPending != 2 || sh.OldestRemoval != 7*time.Second {
-		t.Errorf("share a reads %d pending, oldest %v, want 2 and 7s", sh.RemovalsPending, sh.OldestRemoval)
+
+	if sh := s.Shares[a.share.ID]; sh.RemovalsPending != 3 || sh.OldestRemoval != 7*time.Second {
+		t.Errorf("share a reads %d pending, oldest %v, want 3 and 7s",
+			sh.RemovalsPending, sh.OldestRemoval)
 	}
 	if sh := s.Shares[b.share.ID]; sh.RemovalsPending != 1 || sh.OldestRemoval != 3*time.Second {
 		t.Errorf("share b reads %d pending, oldest %v, want 1 and 3s", sh.RemovalsPending, sh.OldestRemoval)
-	}
-}
-
-// The item a step put back on the loop is still the running one until the
-// loop finishes it: byShare counts it once in that window, and once after.
-func TestByShareCountsAPutBackItemOnce(t *testing.T) {
-	clock := sim.NewTestClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	e := &Engine{d: Deps{
-		Clock:  clock,
-		Logger: slog.New(slog.NewTextHandler(&syncBuffer{}, nil)),
-		Tracer: func(ctx context.Context, _ string, _ ...slog.Attr) (context.Context, func(error)) {
-			return ctx, func(error) {}
-		},
-	}}
-	l := newRemovalLoop(e) // never run: the test calls next, step and finish itself
-	s := entity.NewShareID()
-	l.enqueue(&loopItem{
-		b: &binding{share: Share{ID: s}}, f: entity.NewFileID(), kind: entity.RemoveTruncate,
-		run: func(context.Context) answer { return itemAdvanced },
-	})
-
-	it, _ := l.next(clock.Now())
-	if it == nil {
-		t.Fatal("next took nothing")
-	}
-
-	l.step(it) // advanced: back on the loop, and still l.running
-	if got := l.byShare()[s].pending; got != 1 {
-		t.Errorf("between step and finish byShare counts %d, want 1", got)
-	}
-
-	l.finish()
-	if got := l.byShare()[s].pending; got != 1 {
-		t.Errorf("after finish byShare counts %d, want 1", got)
 	}
 }
 
@@ -486,5 +477,424 @@ func TestAnIndexPastTheQueuesTotalIsCountedNotKept(t *testing.T) {
 
 	if got := q.removalFiguresOf()[b.share.ID].pending; got != total+1 {
 		t.Errorf("%d removals pending, want the %d not done", got, total+1)
+	}
+}
+
+// A removal listed twice, by the call that made it and by the index a Bind
+// reads, is one: it counts once in the figures.
+func TestARemovalListedTwiceCountsOnce(t *testing.T) {
+	q, b, _, _ := newOwed(t)
+	r := listedRemoval{
+		version: entity.VersionOf(3),
+		kind:    entity.RemoveTruncate,
+	}
+	u := entity.UnfinishedRemoval{
+		File:    entity.NewFileID(),
+		Version: r.version,
+		Removal: entity.Removal{Kind: r.kind},
+	}
+
+	q.removals.add(b, u.File, r)
+	q.removals.found(b, u, nil)
+
+	if got := q.removalFiguresOf()[b.share.ID].pending; got != 1 {
+		t.Errorf("%d removals pending, want 1", got)
+	}
+}
+
+// A removal the store finished, listed until its entry is pruned, is not
+// pending: only the ones not done count.
+func TestARemovalDoneIsNotCountedPending(t *testing.T) {
+	q, b, f := newStored(t)
+
+	q.removals.add(b, f, listedRemoval{
+		version: entity.VersionOf(10),
+		kind:    entity.RemoveTruncate,
+		done:    true,
+	})
+
+	if got := len(q.removals.lists[removalKeyOf(b, f)].removals); got != 2 {
+		t.Fatalf("%d removals listed, want 2", got)
+	}
+
+	if got := q.removalFiguresOf()[b.share.ID].pending; got != 1 {
+		t.Errorf("%d removals pending, want the 1 not done", got)
+	}
+}
+
+// newStored is newOwed over a store that is down, with one truncate the store
+// holds listed for f: a batch that runs answers a failure.
+func newStored(t *testing.T) (q *journalQueue, b *binding, f entity.FileID) {
+	t.Helper()
+
+	q, b, _, _ = newOwed(t)
+	f = entity.NewFileID()
+
+	q.e.d.Content = probeContent{
+		probe: &probe{
+			f: q.e.fence,
+		},
+	}
+	q.e.conflictBound.Store(int64(time.Minute))
+	q.removals.add(b, f, listedRemoval{
+		version: entity.VersionOf(1),
+		kind:    entity.RemoveTruncate,
+	})
+
+	return q, b, f
+}
+
+// An unbound share's removals in the store are left alone: another node may
+// serve the share by then. Its list stays for the Drop.
+func TestAShutSharesStoredRemovalsRunNoBatch(t *testing.T) {
+	q, b, f := newStored(t)
+	b.gate.shut()
+
+	k := removalKeyOf(b, f)
+	if out := q.removals.run(t.Context(), k); out != workqueue.Done {
+		t.Errorf("the shut share's run answers %v, want Done", out)
+	}
+
+	list := q.removals.lists[k]
+	if list == nil {
+		t.Fatal("the shut share's list was taken off before its Drop")
+	}
+
+	// The store is down, so a batch that ran is a failure counted.
+	if list.fails != 0 {
+		t.Errorf("the shut share's run ran %d batches, want none", list.fails)
+	}
+}
+
+// A file a long clone is being copied into waits at its backoff with no
+// failure counted, or the wait would raise removal_stalled. Work of its own
+// that a slow run left out asks for no wait: it may be the clone's end.
+func TestRemovalsBehindACloneNeverStall(t *testing.T) {
+	q, b, f := newStored(t)
+
+	fe := q.e.files.lockFor(f)
+	fe.regs = append(fe.regs, &reg{
+		dst: true,
+		run: &cloneRun{},
+	})
+	q.e.files.unlock(f, fe)
+
+	k := removalKeyOf(b, f)
+
+	for i := range stallAfter + 1 {
+		if out := q.removals.run(t.Context(), k); out != workqueue.Retry {
+			t.Fatalf("run %d behind the clone answers %v, want Retry", i+1, out)
+		}
+	}
+
+	// The store is down, so a batch that ran is a failure counted too.
+	if list := q.removals.lists[k]; list.fails != 0 || list.stalled {
+		t.Errorf("%d failures counted behind a clone, stalled %v, want none and no batch run",
+			list.fails, list.stalled)
+	}
+
+	for range 2 {
+		o := owing(b, func() answer {
+			q.e.d.Clock.(*sim.TestClock).Advance(time.Minute)
+
+			return itemDone
+		})
+		o.f = f
+		q.addObligation(o)
+	}
+
+	if out := q.removals.run(t.Context(), k); out != workqueue.Done {
+		t.Errorf("the run that left work of the file's own answers %v, want Done", out)
+	}
+}
+
+// A batch the stop cut is no failure of the store: neither the count nor the
+// runs labelled error see it. One cut at the end of its time is.
+func TestOnlyABatchCutByItsTimeIsAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cause  error
+		fails  int
+		errors int64
+	}{
+		{
+			name:   "time",
+			cause:  context.DeadlineExceeded,
+			fails:  1,
+			errors: 1,
+		},
+		{
+			name:  "stop",
+			cause: context.Canceled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, b, f := newStored(t)
+			ctx, cut := context.WithCancelCause(t.Context())
+			cut(tc.cause)
+
+			k := removalKeyOf(b, f)
+			if out := q.removals.run(ctx, k); out != workqueue.Retry {
+				t.Errorf("the run cut answers %v, want Retry", out)
+			}
+
+			if n := q.removals.lists[k].fails; n != tc.fails {
+				t.Errorf("%d failures counted, want %d", n, tc.fails)
+			}
+
+			if n := q.removals.runs[runError].Load(); n != tc.errors {
+				t.Errorf("%d runs labelled error, want %d", n, tc.errors)
+			}
+		})
+	}
+}
+
+// A run is named after the oldest removal not done, the one it works on,
+// whatever the order the list was made in, or the alarm would send the
+// operator after the wrong one. With all done it is the newest.
+func TestARunIsNamedAfterTheOldestRemovalNotDone(t *testing.T) {
+	removal := func(v uint64, kind entity.RemovalKind, done bool) listedRemoval {
+		return listedRemoval{
+			version: entity.VersionOf(v),
+			kind:    kind,
+			done:    done,
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		removals []listedRemoval
+		kind     entity.RemovalKind
+		pending  bool
+	}{
+		{
+			name: "out of order",
+			removals: []listedRemoval{
+				removal(3, entity.RemoveRelease, false),
+				removal(1, entity.RemoveClone, true),
+				removal(2, entity.RemoveTruncate, false),
+			},
+			kind:    entity.RemoveTruncate,
+			pending: true,
+		},
+		{
+			name: "all done",
+			removals: []listedRemoval{
+				removal(3, entity.RemoveRelease, true),
+				removal(2, entity.RemoveTruncate, true),
+			},
+			kind: entity.RemoveRelease,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newest, kind, pending := (&removalList{
+				removals: tc.removals,
+			}).left()
+			if newest != entity.VersionOf(3) || kind != tc.kind || pending != tc.pending {
+				t.Errorf("left = %x, %v, %v; want version 3, %v, %v",
+					newest, kind, pending, tc.kind, tc.pending)
+			}
+		})
+	}
+}
+
+// The age of what a full queue made the engine forget is that of the oldest
+// removal, not of the first one forgotten.
+func TestTheOldestOfTheLostIsTheFirstSeen(t *testing.T) {
+	q, b, clock, _ := newOwed(t)
+	old := clock.Now()
+
+	clock.Advance(time.Hour)
+
+	for _, seen := range []time.Time{clock.Now(), old} {
+		q.removals.lose(&removalList{
+			b: b,
+			removals: []listedRemoval{
+				{
+					seen: seen,
+				},
+			},
+		})
+	}
+
+	if got := q.removalFiguresOf()[b.share.ID]; got.pending != 2 || got.oldest != time.Hour {
+		t.Errorf("%d lost, the oldest %v old; want 2, the oldest 1h0m0s", got.pending, got.oldest)
+	}
+}
+
+// A file refused by the queue while a run of it does its work leaves nothing
+// to post again: a mark kept past its list would crash the next look at the
+// refused files.
+func TestAFinishedFileIsNoLongerRefused(t *testing.T) {
+	q, b, _, _ := newOwed(t)
+
+	if err := q.sched.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	o := owing(b, always(itemDone))
+	q.addObligation(o)
+
+	shard, k := b.share.Shard, removalKeyOf(b, o.f)
+	if !q.removals.refused[shard][k] {
+		t.Fatal("the stopped queue did not refuse the file")
+	}
+
+	q.removals.run(t.Context(), k)
+
+	if n := len(q.removals.refused[shard]); n != 0 {
+		t.Errorf("%d files marked refused after the only one finished, want none", n)
+	}
+}
+
+// A dropped share leaves nothing on the lists' books: its lost removals would
+// stay in the gauges, of a share that is gone, until a restart.
+func TestADropForgetsWhatTheListsKeptOfTheShare(t *testing.T) {
+	q, b, f := newStored(t)
+	l, shard := q.removals, b.share.Shard
+
+	l.lose(l.lists[removalKeyOf(b, f)])
+	l.refused[shard] = map[workqueue.Key]bool{
+		removalKeyOf(b, f): true,
+	}
+	l.swept[shard] = 1
+
+	// The store failed the file's last run: a node would fence for it for good.
+	fence, _ := newClockFence()
+	q.e.fence = fence
+	fence.begin()
+	fence.end(q.removalCtx(), errStoreDown, f)
+
+	if n := fence.failing.Load(); n != 1 {
+		t.Fatalf("%d owners failing after the store's failure, want 1", n)
+	}
+
+	q.dropRemovals(b)
+
+	// A call that committed its removal before the drop can list it after.
+	l.add(b, f, listedRemoval{
+		version: entity.VersionOf(9),
+		kind:    entity.RemoveTruncate,
+	})
+
+	if n := fence.failing.Load(); n != 0 {
+		t.Errorf("%d owners failing after the drop, want 0", n)
+	}
+
+	if got, ok := q.removalFiguresOf()[b.share.ID]; ok {
+		t.Errorf("the dropped share still counts %d removals", got.pending)
+	}
+
+	if len(l.lists)+len(l.refused)+len(l.swept)+len(l.admitted) != 0 {
+		t.Errorf("the drop left lists %v, refused %v, swept %v, admitted %v",
+			l.lists, l.refused, l.swept, l.admitted)
+	}
+}
+
+// inTime runs f and fails the test when it has not returned within ten
+// seconds, a backstop: f waits on nothing.
+func inTime(t *testing.T, what string, f func()) {
+	t.Helper()
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		f()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not return", what)
+	}
+}
+
+// A stop ends the work left with the lists open to it, as a release's end
+// takes them again, and leaves no alarm standing nor an owner failing: the
+// store's failure outside a run is on no file's list, so only the stop clears
+// it.
+func TestAStopLeavesNoAlarmAndNoFailingOwner(t *testing.T) {
+	q, b, _, log := newOwed(t)
+
+	f, _ := newClockFence()
+	q.e.fence = f
+	f.begin()
+	f.end(q.removalCtx(), errStoreDown)
+
+	if n := f.failing.Load(); n != 1 {
+		t.Fatalf("%d owners failing after the store's failure, want 1", n)
+	}
+
+	o := owing(b, always(itemRetry))
+	o.end = func() {
+		q.removalFiguresOf()
+	}
+	q.addObligation(o)
+
+	for range stallAfter {
+		q.removals.run(t.Context(), removalKeyOf(b, o.f))
+	}
+
+	if !o.stalled {
+		t.Fatal("the work that failed five times is not stalled")
+	}
+
+	inTime(t, "the end of the lists", func() {
+		q.removals.endAll(nil)
+	})
+
+	if !strings.Contains(log.String(), "removal_stalled cleared") {
+		t.Error("removal_stalled still stands after the stop")
+	}
+
+	if n := f.failing.Load(); n != 0 {
+		t.Errorf("%d owners failing after the stop, want 0", n)
+	}
+}
+
+// A clone waiting for a run of its file's removals ends with its context: a
+// stop would wait for the store behind that run otherwise.
+func TestTheWaitForARunEndsWithItsContext(t *testing.T) {
+	q, _, _, _ := newOwed(t)
+	f := entity.NewFileID()
+
+	finish, ok := q.e.beginResume(f)
+	if !ok {
+		t.Fatal("no run of the file's removals began")
+	}
+
+	defer finish()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	inTime(t, "the wait", func() {
+		if err := q.e.awaitResume(ctx, f); !errors.Is(err, context.Canceled) {
+			t.Errorf("the wait answers %v, want context.Canceled", err)
+		}
+	})
+}
+
+// A journal with no queue left runs no removal work: what is added to it ends
+// at once, so its guard is freed, and a store call made for it is refused.
+func TestAJournalWithNoQueueEndsItsRemovalWork(t *testing.T) {
+	var q *journalQueue
+
+	ends := 0
+	o := owing(&binding{}, always(itemDone))
+	o.end = func() {
+		ends++
+	}
+
+	q.addObligation(o)
+
+	if ends != 1 {
+		t.Errorf("the work ended %d times, want once", ends)
+	}
+
+	if err := q.removalCtx().Err(); !errors.Is(err, context.Canceled) {
+		t.Errorf("the context of the work answers %v, want context.Canceled", err)
 	}
 }

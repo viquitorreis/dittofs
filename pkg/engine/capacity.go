@@ -139,7 +139,7 @@ func (r row) answer() error {
 // without counting or logging it: for a call that answers no client.
 //
 // decision: a refusal answered here cancels no read-ahead, as answeringRefusals'
-// cancelFor does: the calls that come here (the removal loop's clone reserve,
+// cancelFor does: the calls that come here (a removal run's clone reserve,
 // a clone's staging, Forget at Drop) answer no client and retry, and a fill
 // that meets the same limit is refused by the journal, so the cost is a
 // prefetch's remote bytes wasted, never a write refused or data lost.

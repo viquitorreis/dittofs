@@ -367,9 +367,5 @@ func (e *Engine) rerunFile(ctx context.Context, f unappliedFile) bool {
 		q.post()
 	}
 
-	for _, run := range o.rebuilt {
-		run()
-	}
-
 	return true
 }

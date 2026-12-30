@@ -67,9 +67,9 @@ func TestADropRefusedForTheHeadroomIsRetryLater(t *testing.T) {
 	}
 }
 
-// The removal loop's clone step answers a capacity refusal of CloneTarget at
+// The clone step of a removal run answers a capacity refusal of CloneTarget at
 // once: no repack, no refusal counted, no warning and no journal_full.
-func TestTheLoopsCloneTargetRefusalIsAnsweredAtOnce(t *testing.T) {
+func TestARunsCloneTargetRefusalIsAnsweredAtOnce(t *testing.T) {
 	var logged lockedBuffer
 
 	var rf *repackFault
@@ -88,19 +88,19 @@ func TestTheLoopsCloneTargetRefusalIsAnsweredAtOnce(t *testing.T) {
 	}
 
 	if n := rf.calls.Load(); n != 0 {
-		t.Errorf("%d repacks for the loop's refusal, want 0", n)
+		t.Errorf("%d repacks for the run's refusal, want 0", n)
 	}
 
 	if n := u.e.Stats().WriteRefusals; n != 0 {
-		t.Errorf("%d refusals counted, want 0: the loop's refusal answers no client", n)
+		t.Errorf("%d refusals counted, want 0: the run's refusal answers no client", n)
 	}
 
 	if strings.Contains(logged.String(), "write refused") {
-		t.Errorf("the loop's refusal was warned: %q", logged.String())
+		t.Errorf("the queue's refusal was warned: %q", logged.String())
 	}
 
 	if c := fullConds(u.e); len(c) != 0 {
-		t.Errorf("the loop's refusal raised %d journal_full conditions, want none", len(c))
+		t.Errorf("the queue's refusal raised %d journal_full conditions, want none", len(c))
 	}
 }
 

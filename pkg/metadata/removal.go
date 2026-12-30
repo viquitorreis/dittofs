@@ -742,12 +742,23 @@ const batchItemKeys = 10
 // whether a batch committed before err: a run cut short that still moved a
 // cursor.
 //
+// held names the clone whose source the caller holds, by the version of its
+// removal, zero for none. A clone not done of any other version is refused with
+// ErrCloneNotHeld before its first batch, those of the removals older than it
+// kept: its source may have been released since, and a batch would copy
+// whatever took its place.
+//
 // ponytail: nothing moves to history, because no snapshot cut is recorded
 // yet, so a dropped ref is dated by nothing and an overwrite record is
 // dropped whole with the batch that reaches its start, not narrowed for the
 // next batch to date by. Date and move what a live cut sees here when cuts
 // land.
-func (c Content) Resume(ctx context.Context, share entity.ShareID, file entity.FileID) (advanced bool, err error) {
+func (c Content) Resume(
+	ctx context.Context,
+	share entity.ShareID,
+	file entity.FileID,
+	held entity.JournalVersion,
+) (advanced bool, err error) {
 	for {
 		// A batch that never lands, as under a store that drops its writes,
 		// leaves more set forever: the loop stops on cancel regardless.
@@ -765,7 +776,7 @@ func (c Content) Resume(ctx context.Context, share entity.ShareID, file entity.F
 				tx.Freeing()
 			}
 			lost = lost[:0] // an attempt the store retries carries its refs again
-			more, err = c.s.resumeBatch(tx, share, file, &lost)
+			more, err = c.s.resumeBatch(tx, share, file, held, &lost)
 			return err
 		})
 		if err != nil {
@@ -823,13 +834,23 @@ func (c Content) nextFrees(ctx context.Context, share entity.ShareID, file entit
 
 // resumeBatch runs one batch of the oldest removal not done, reporting
 // whether any removal is left. A clone's batch appends to lost each
-// destination extent it carries as Lost from a source ref with no chunk.
-func (s *Store) resumeBatch(tx kv.Txn, share entity.ShareID, file entity.FileID, lost *[]entity.Extent) (bool, error) {
+// destination extent it carries as Lost from a source ref with no chunk. A
+// clone but the one at held is refused with ErrCloneNotHeld.
+func (s *Store) resumeBatch(
+	tx kv.Txn,
+	share entity.ShareID,
+	file entity.FileID,
+	held entity.JournalVersion,
+	lost *[]entity.Extent,
+) (bool, error) {
 	ms, err := masksOf(tx, share, file)
 	if err != nil || len(ms) == 0 {
 		return false, err
 	}
 	m := ms[0]
+	if m.Kind == entity.RemoveClone && m.Version != held {
+		return false, entity.ErrCloneNotHeld
+	}
 	if _, err := tx.Get(removalKey(share, file, m.Version)); err != nil {
 		return false, err // tracked: two runners of one removal serialise
 	}

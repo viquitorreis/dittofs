@@ -211,8 +211,15 @@ type Content interface {
 	Covering(ctx context.Context, share entity.ShareID, file entity.FileID, off, n int64) iter.Seq2[entity.Span, error]
 	offload.Store
 	// Resume runs the file's removal from its cursor. advanced reports that a
-	// batch committed and the cursor moved, whether or not err is set.
-	Resume(ctx context.Context, share entity.ShareID, file entity.FileID) (advanced bool, err error)
+	// batch committed and the cursor moved, whether or not err is set. held is
+	// the version of the clone whose source the caller holds, zero for none:
+	// any other clone not done is refused with entity.ErrCloneNotHeld.
+	Resume(
+		ctx context.Context,
+		share entity.ShareID,
+		file entity.FileID,
+		held entity.JournalVersion,
+	) (advanced bool, err error)
 	PruneRemovals(ctx context.Context, share entity.ShareID, file entity.FileID, atOrBelow entity.JournalVersion) error
 	UnfinishedRemovals(ctx context.Context, share entity.ShareID, shard uint64) iter.Seq2[entity.UnfinishedRemoval, error]
 	VersionFloor(ctx context.Context, shares []entity.ShareID) (entity.JournalVersion, error)

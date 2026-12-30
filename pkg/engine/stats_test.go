@@ -132,7 +132,7 @@ func TestStatsReportsRemovalStalled(t *testing.T) {
 	x.failing[f] = false
 	x.mu.Unlock()
 	u.until(t, "f's removal is pruned once the fault clears", func() bool { return u.unpruned(t, f) == 0 })
-	// The loop prunes before it clears the condition, so the clear is waited
+	// The run prunes before it clears the condition, so the clear is waited
 	// for rather than read once.
 	u.until(t, "removal_stalled clears once the removal finishes", func() bool {
 		_, ok := shareCondition(u.e.Stats(), u.share.ID, "removal_stalled", f)
@@ -379,7 +379,9 @@ func TestStatsClearsRemovalStalledOnAdvance(t *testing.T) {
 	// passed on the clock left still.
 	before := u.e.Stats().RemovalRuns
 	u.fault(t, removalSet(2, 0, errInjected))
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
+	eventually(t, "the removal work waits on its backoff", func() bool {
+		return u.e.LoopParked(u.share.ID)
+	})
 	u.clock.Advance(time.Minute)
 	eventually(t, "an advanced run and a failed one after it", func() bool {
 		st := u.e.Stats().RemovalRuns
@@ -399,7 +401,7 @@ func TestStatsClearsRemovalStalledOnDrop(t *testing.T) {
 	var hold atomic.Bool
 	entered, open := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	u := newUnit(t, onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+	u := newUnit(t, onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 		if file != f {
 			return next.Resume(ctx, s, file)
 		}
@@ -645,13 +647,13 @@ func TestStatsReportsRemovalsPending(t *testing.T) {
 	}
 }
 
-// A removal whose phase 2 is running is still pending: the loop takes it off
-// its list while it runs, and Stats must not read it as done.
+// A removal whose phase 2 is running is still pending: its run takes it off
+// the list only once pruned, and Stats must not read it as done.
 func TestStatsCountsTheRunningRemoval(t *testing.T) {
 	var f entity.FileID
 	entered, open := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	u := newUnit(t, onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+	u := newUnit(t, onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 		if file == f {
 			once.Do(func() { close(entered) })
 			<-open

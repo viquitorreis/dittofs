@@ -530,7 +530,21 @@ func onRemove(f removeFn) func(*engine.Deps) {
 }
 
 // resumeFn answers a phase 2's Resume in place of the store, next.
-type resumeFn func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error)
+type resumeFn func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error)
+
+// heldResume is the store's Resume for a caller that holds the clone at held.
+type heldResume struct {
+	content engine.Content
+	held    entity.JournalVersion
+}
+
+func (x heldResume) Resume(
+	ctx context.Context,
+	s entity.ShareID,
+	file entity.FileID,
+) (bool, error) {
+	return x.content.Resume(ctx, s, file, x.held)
+}
 
 // resumeHook is the store with its Resumes answered by f.
 type resumeHook struct {
@@ -538,8 +552,13 @@ type resumeHook struct {
 	f resumeFn
 }
 
-func (x resumeHook) Resume(ctx context.Context, s entity.ShareID, file entity.FileID) (bool, error) {
-	return x.f(ctx, x.Content, s, file)
+func (x resumeHook) Resume(
+	ctx context.Context,
+	s entity.ShareID,
+	file entity.FileID,
+	held entity.JournalVersion,
+) (bool, error) {
+	return x.f(ctx, heldResume{x.Content, held}, s, file)
 }
 
 // onResume has f answer the unit's Resumes.

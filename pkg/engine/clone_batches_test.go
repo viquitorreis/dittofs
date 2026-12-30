@@ -552,3 +552,34 @@ func TestACloneFailingAfterALongSizingStalls(t *testing.T) {
 
 	c.finished(t)
 }
+
+// A clone whose copies the destination's journal has no space for is retried
+// for as long as that lasts, and never counts as failing: ten refusals raise
+// nothing, and the clone finishes with its bytes once the space is back.
+func TestACloneWaitingForSpaceNeverStalls(t *testing.T) {
+	const refusals = 10
+
+	refused := 0
+	c := newLoggedClone(t, 2*mib, func(_ *loggedClone, step string) error {
+		if strings.HasPrefix(step, "reserve") && refused < refusals {
+			refused++
+
+			return &journal.NoSpaceError{
+				Limit:   journal.LimitShare,
+				Missing: mib,
+				Unit:    journal.UnitBytes,
+			}
+		}
+
+		return nil
+	})
+
+	c.until(t, "every refusal answered", func() bool {
+		if c.e.RemovalStalled(c.dst) {
+			t.Fatal("a clone waiting for space raised removal_stalled")
+		}
+
+		return c.log.ran("reserve") > refusals
+	})
+	c.finished(t)
+}

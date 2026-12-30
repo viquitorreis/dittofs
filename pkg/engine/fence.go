@@ -157,14 +157,15 @@ func withOwner(ctx context.Context, o *ownerState) context.Context {
 }
 
 // release ends o's failing, if it is, so an owner that stops leaves no
-// failing behind. A retrying owner's loop calls it as it returns, after its
-// last store call, so an owner that stops while failing does not keep an idle
+// failing behind. A retrying owner's loop calls it as it returns, and Close
+// for the removal lists once it ended them, after the last store call, so an
+// owner that stops while failing does not keep an idle
 // node fenced. f is nil only in a test that builds its engine without New.
 //
-// decision: runClone and unstage carry the removal loop's mark off its
-// goroutine, so a store error of theirs after the loop's release marks the
-// owner failing again, and nothing releases it. That holds only while such an
-// error comes after Close halted the loops; release from cloning's join too
+// decision: runClone and unstage carry the removal lists' mark outside a run,
+// so a store error of theirs after the lists' release marks the owner failing
+// again, and nothing releases it. That holds only while such an error comes
+// after Close ended the lists; release from cloning's join too
 // if one is seen fencing a live node.
 func (f *fence) release(o *ownerState) { f.forget(o) }
 
@@ -172,8 +173,8 @@ func (f *fence) release(o *ownerState) { f.forget(o) }
 // failing once none is left failing at the store. Besides a commit and a
 // failure of the item's own, an item leaves this way when its owner stops
 // retrying it: the group commit's file whose writes left another way, was
-// taken off by an unbind or lost with its journal, and the removal loop's
-// item that finished or was ended. Kept, it would hold the owner failing
+// taken off by an unbind or lost with its journal, and the file
+// whose removal work finished or was ended. Kept, it would hold the owner failing
 // and fence a quiet node on a healthy store.
 func (f *fence) forget(o *ownerState, items ...any) {
 	if f != nil && o != nil && o.settle(items) {
@@ -193,19 +194,25 @@ func (f *fence) committed() {
 // whole.
 //
 // decision: a conflict, a call its context cancelled, the store's refusal of
-// the operations themselves, a file gone stale and a marks write a newer open
-// replaced each fail one file or one call, which the group commit's split or
-// the owner's own condition answers, so none is the store's; a per-file entry
-// in Existence.Commit's map never reaches here, as that call committed. Every
-// other error is the store's, a deadline the engine's own bound cut included,
-// since an erroring store must fence as one that answers nothing does. A
-// record of a file's own that does not decode, which the store reports as an
-// error of the whole call, counts here as the store's; end counts it as the
-// file's once a call carries that file alone.
+// the operations themselves, a file gone stale, a clone the caller does not
+// hold, a file whose clone is not done and a marks write a newer open replaced
+// each fail one file or one call, which the group commit's split or the owner's
+// own condition answers, so none is the store's. The clone not done is
+// entity.ErrDelay, the answer to a truncate, a deallocate or another clone of
+// that file. It can last until a restart, and counted here it would fence a
+// quiet node on a healthy store. Count it once a store answers it for itself as
+// a whole. A per-file entry in Existence.Commit's map never reaches here, as
+// that call committed. Every other error is the store's, a deadline the
+// engine's own bound cut included, since an erroring store must fence as one
+// that answers nothing does. A record of a file's own that does not decode,
+// which the store reports as an error of the whole call, counts here as the
+// store's; end counts it as the file's once a call carries that file alone.
 func storeFailed(err error) bool {
 	return !errors.Is(err, merrs.ErrTxnConflict) &&
 		!errors.Is(err, context.Canceled) &&
 		!errors.Is(err, entity.ErrStale) &&
+		!errors.Is(err, entity.ErrCloneNotHeld) &&
+		!errors.Is(err, entity.ErrDelay) &&
 		!errors.Is(err, entity.ErrOpenGenMoved) &&
 		!merrs.IsInvalidArgumentError(err)
 }
@@ -380,13 +387,18 @@ type fencedContent struct {
 //
 // decision: a Resume that committed no batch and failed nothing found no
 // removal left, and wrote nothing, so it is neither a commit nor a failure.
-// Counted as a commit, the removal loop's retry of a file whose removal ran
+// Counted as a commit, the removal source's retry of a file whose removal ran
 // and whose prune keeps failing would restart the fence's clock and clear the
 // owner every second, on a store that refuses every write. Count it again if
 // such a Resume is ever seen to write.
-func (c fencedContent) Resume(ctx context.Context, share entity.ShareID, file entity.FileID) (bool, error) {
+func (c fencedContent) Resume(
+	ctx context.Context,
+	share entity.ShareID,
+	file entity.FileID,
+	held entity.JournalVersion,
+) (bool, error) {
 	c.f.begin()
-	advanced, err := c.Content.Resume(ctx, share, file)
+	advanced, err := c.Content.Resume(ctx, share, file, held)
 	switch {
 	case !advanced && err == nil:
 		c.f.outstanding.Add(-1)

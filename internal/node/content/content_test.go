@@ -636,7 +636,7 @@ func TestComposeLogsALostCarryToTheEnginesLogger(t *testing.T) {
 	if err := fs.Store.Existence().Clone(ctx, op, nil); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
-	if _, err := d.Content.Resume(ctx, share, dst.ID); err != nil {
+	if _, err := d.Content.Resume(ctx, share, dst.ID, op.Version); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 	want := fmt.Sprintf(`level=ERROR msg="a clone carried a source ref with no chunk as lost" share=%s file=%s`, share, dst.ID)

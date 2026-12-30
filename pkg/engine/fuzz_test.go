@@ -631,7 +631,7 @@ func owedRemovalsStay(env *fuzz.Env, w *engineWorld) error {
 // when a seed shows that.
 const idleQuietYields = 1 << 10
 
-// idle waits until the group commit and the removal loop have run everything
+// idle waits until the group commit and the removal queue have run everything
 // that is due and wait again, and the journal under them, its own timer's
 // sync among it, has stopped moving. The loops run on their own goroutines,
 // so a step that went on earlier would leave it to the scheduler whether
@@ -3311,11 +3311,11 @@ func parsed(t *testing.T, call string) fuzz.Args {
 	return program[0].Args
 }
 
-// TestARemovalStepLeavesTheLoopNothingToRun holds a removal step to ending only
-// once the removal loop has made its first try. On one processor, a step that
+// TestARemovalStepLeavesTheQueueNothingToRun holds a removal step to ending only
+// once the removal queue has made its first try. On one processor, a step that
 // did not wait would leave that try to run after the store works again, and the
 // truncate would commit.
-func TestARemovalStepLeavesTheLoopNothingToRun(t *testing.T) {
+func TestARemovalStepLeavesTheQueueNothingToRun(t *testing.T) {
 	procs := runtime.GOMAXPROCS(1)
 	t.Cleanup(func() {
 		runtime.GOMAXPROCS(procs)

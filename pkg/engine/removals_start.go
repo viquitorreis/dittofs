@@ -14,20 +14,20 @@ import (
 // clone removal not done that start step 4 lists.
 type cloneRemovalFunc func(share entity.ShareID, file entity.FileID, r entity.Removal)
 
-// queuedRemoval is what step 4 found of one file: its unfinished removals, for
-// the lists of the journal of b, or, when it is set, the item of a rebuilt
-// clone, for that journal's loop.
+// queuedRemoval is what steps 3 and 4 found of one file, for the lists of the
+// journal of b: its unfinished removals or, when it is set, the work of a
+// rebuilt clone.
 type queuedRemoval struct {
 	b        *binding
 	f        entity.FileID
 	removals []listedRemoval
-	it       *loopItem
+	o        *obligation
 }
 
-// post hands the removals to what runs them.
+// post lists what was found and posts its file.
 func (r queuedRemoval) post() {
-	if r.it != nil {
-		r.b.gc.removals.enqueue(r.it)
+	if r.o != nil {
+		r.b.gc.queue.addObligation(r.o)
 
 		return
 	}

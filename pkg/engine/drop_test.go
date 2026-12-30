@@ -288,7 +288,7 @@ func TestDropAfterCloseAnswersClosed(t *testing.T) {
 }
 
 // held is a unit whose share is unbound while a clone item of it is held
-// running in the loop, and the Drop that waits for that item.
+// in its run, and the Drop that waits for that item.
 func dropHeldByAnItem(t *testing.T) (*unit, *loopItem, <-chan error) {
 	t.Helper()
 
@@ -321,7 +321,7 @@ func dropHeldByAnItem(t *testing.T) (*unit, *loopItem, <-chan error) {
 	return u, held, done
 }
 
-// A Drop waits for the item the loop is running for the share, and ends it
+// A Drop waits for the item a run holds for the share, and ends it
 // once.
 func TestDropJoinsTheRunningItemOfTheShareAndEndsIt(t *testing.T) {
 	u, held, done := dropHeldByAnItem(t)
@@ -341,9 +341,9 @@ func TestDropJoinsTheRunningItemOfTheShareAndEndsIt(t *testing.T) {
 	}
 }
 
-// A Drop frees the guard of the file of the item the loop is running for the
+// A Drop frees the guard of the file of the item a run holds for the
 // share. The file is not on the group commit's due set: a clone's copies are
-// put in the entry without being noted, and the loop's end of a clone leaves
+// put in the entry without being noted, and the end of a clone leaves
 // the destination's guard held, so only the running item's file reaches
 // discard.
 func TestDropFreesTheGuardOfTheFileOfTheRunningItem(t *testing.T) {
@@ -425,23 +425,13 @@ func TestCloseWaitsForADropInProgress(t *testing.T) {
 func TestADropEndsTheParkedItemsOfTheShareOnce(t *testing.T) {
 	u := newUnit(t)
 	other := u.bindShare(t, "other", u.share.Namespace)
-	block := u.post(other, entity.RemoveTruncate, true)
-
-	t.Cleanup(func() {
-		select {
-		case <-block.release:
-		default:
-			close(block.release)
-		}
-	})
-
-	<-block.entered
+	release := u.holdRuns(t, other)
 
 	parked := u.post(u.share.ID, entity.RemoveRelease, false)
 	clone := u.post(u.share.ID, entity.RemoveClone, false)
 
 	u.unbind(t)
-	close(block.release)
+	release()
 	<-clone.entered
 
 	if err := u.e.Drop(t.Context(), u.share.ID, u.share.Tag); err != nil {
@@ -724,6 +714,7 @@ func TestDropEndsAReleasesRetryWithUnavailableAndNoDone(t *testing.T) {
 
 	for !r.e.RemovalStalled(f) {
 		r.clock.Advance(time.Second)
+		r.e.WakeQueues()
 		runtime.Gosched()
 	}
 
@@ -755,7 +746,7 @@ func TestDropEndsAReleasesRetryWithUnavailableAndNoDone(t *testing.T) {
 	}
 
 	if got := r.e.RemovalsPending(); got != 0 {
-		t.Errorf("removal items left on the loop after Drop = %d, want 0", got)
+		t.Errorf("removal items left on the queue after Drop = %d, want 0", got)
 	}
 
 	removes := len(r.calls(0, "remove"))

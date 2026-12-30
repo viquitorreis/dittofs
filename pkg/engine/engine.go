@@ -119,7 +119,6 @@ type Engine struct {
 	beforeTake      atomic.Pointer[func()]                          // a test's seam: run before each take of a group commit's loop
 	fullChecked     atomic.Pointer[func()]                          // a test's seam: run each time a group commit's loop judged journal_full's room
 	fullJudging     atomic.Pointer[func()]                          // a test's seam: run between a judge's reads and its verdict
-	removalArm      atomic.Pointer[func()]                          // a test's seam: run between the removal loop's read of the clock and its timer's arm
 	afterRegister   func() error                                    // a test's hook: run once a clone's registrations are installed; an error stops the clone there
 	awaiting        func()                                          // a test's hook: run by AwaitClones once it has read the clones it waits for
 
@@ -487,7 +486,7 @@ func (e *Engine) publishStart(
 // publishOpened makes what start steps 1 to 5 left of one device the
 // engine's: the shares served join the table, the journal joins its journals
 // beside the other devices', the device's health replaces what it was, and the
-// removals found are posted to their loops, as is the rebuild of each clone.
+// removals found, the rebuild of each clone among them, are posted.
 // It is Start's last step for each device and a late attach's, and the caller
 // holds mu.
 func (e *Engine) publishOpened(o *opened) {
@@ -548,10 +547,6 @@ func (e *Engine) publishOpened(o *opened) {
 				b.gc.queue.index(b)
 			}
 		}
-	}
-
-	for _, run := range o.rebuilt {
-		run()
 	}
 }
 
@@ -654,11 +649,12 @@ func (e *Engine) startOver(
 //
 // It is a read: of the engine's locks it takes only the lifecycle mutex,
 // which no content call takes, the condition set's, which is held for no
-// call but a condition's log line, each removal loop's, held for no run and no store call (a log
-// write can make either of the last two wait), the unread raise times' and the group commits'
-// table's, held for no call, and each work scheduler's, held for no Rebuild and no Run;
-// it reads the share table and the counters without a lock and makes no I/O beyond each
-// journal's Stats. While a journal counts a suspect segment it also walks the journal's
+// call but a condition's log line, each journal's removal lists', held for no
+// run and no store call (a log write can make either of the last two wait), the
+// unread raise times' and the group commits' table's, held for no call, and
+// each work scheduler's, held for no Rebuild and no Run; it reads the share
+// table and the counters without a lock and makes no I/O beyond each journal's
+// Stats. While a journal counts a suspect segment it also walks the journal's
 // segment listing, whose rows take each durability stream's mutex.
 //
 // ponytail: the walk lists every segment to find the suspect ones. Add a journal
@@ -859,25 +855,18 @@ func (e *Engine) counters(s *Stats, table bindings) {
 		}
 		seen[b.gc] = true
 		for r, name := range runResultNames {
-			s.RemovalRuns[name] += b.gc.removals.runs[r].Load()
-
 			if q := b.gc.queue; q != nil {
 				s.RemovalRuns[name] += q.removals.runs[r].Load()
 			}
 		}
 
-		for _, figures := range []map[entity.ShareID]removalFigures{
-			b.gc.removals.byShare(),
-			b.gc.queue.removalFiguresOf(),
-		} {
-			for id, f := range figures {
-				sh := s.Shares[id]
-				sh.RemovalsPending += f.pending
-				sh.OldestRemoval = max(sh.OldestRemoval, f.oldest)
-				s.Shares[id] = sh
-				s.RemovalsPending += f.pending
-				s.OldestRemoval = max(s.OldestRemoval, f.oldest)
-			}
+		for id, f := range b.gc.queue.removalFiguresOf() {
+			sh := s.Shares[id]
+			sh.RemovalsPending += f.pending
+			sh.OldestRemoval = max(sh.OldestRemoval, f.oldest)
+			s.Shares[id] = sh
+			s.RemovalsPending += f.pending
+			s.OldestRemoval = max(s.OldestRemoval, f.oldest)
 		}
 	}
 }

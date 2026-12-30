@@ -433,7 +433,7 @@ func TestSelfFenceOnARetriedRaise(t *testing.T) {
 	}
 }
 
-// The removal loop's prune, a retrying owner's, failing for 31 s fences the
+// The removal queue's prune, a retrying owner's, failing for 31 s fences the
 // node: the content view New wires counts toward the fence.
 func TestSelfFenceOnAFailingPrune(t *testing.T) {
 	u := newFenceUnit(t)
@@ -463,7 +463,9 @@ func TestSelfFenceCountsAnAdvancedPhase2AsACommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "a failed phase 2 run", func() bool { return runs()["error"] > 0 })
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
+	eventually(t, "the removal queue waits on its backoff", func() bool {
+		return u.e.LoopParked(u.share.ID)
+	})
 	u.clock.Advance(20 * time.Second)
 	eventually(t, "a second failed phase 2 run, in backoff", func() bool {
 		return u.e.LoopParked(u.share.ID) && runs()["error"] > 1
@@ -1167,7 +1169,7 @@ func TestSelfFenceNotOnAnUndecodableRecordAfterAStoreErrorCommitted(t *testing.T
 // writes refused with an error of the store's own, a's on a ref record that
 // does not decode. With nothing else written, the node fences 30 s after the
 // first failed run. Letting a's failure clear x's at the store, as the
-// removal loop is one owner for both, fences nothing here.
+// removal work is one owner for both, fences nothing here.
 func TestSelfFenceOnARemovalFailingAtTheStoreBesideAnUndecodableRecord(t *testing.T) {
 	u := newFenceUnit(t)
 	a, x, b := u.create(t, "a"), u.create(t, "x"), u.create(t, "b")
@@ -1228,7 +1230,7 @@ func TestSelfFenceOnARemovalWhosePruneFailsAtTheStore(t *testing.T) {
 
 	u.faults.SetFault(nil)
 	u.until(t, "the prune commits", func() bool { return u.e.Stats().RemovalRuns["done"] == 1 })
-	eventually(t, "the removal loop idle", func() bool { return u.e.LoopParked(u.share.ID) })
+	eventually(t, "the removal queue idle", func() bool { return u.e.LoopParked(u.share.ID) })
 	if n, failing := u.e.FenceBusy(); n != 0 || failing {
 		t.Errorf("once the removal finished: %d outstanding, failing %v; want 0 and false", n, failing)
 	}
@@ -1250,7 +1252,9 @@ func TestSelfFenceCountsAPhase2ThatCommitsEveryBatchAsACommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "a failed phase 2 run", func() bool { return runs()["error"] > 0 })
-	eventually(t, "the removal loop waits on its backoff", func() bool { return u.e.LoopParked(u.share.ID) })
+	eventually(t, "the removal queue waits on its backoff", func() bool {
+		return u.e.LoopParked(u.share.ID)
+	})
 	u.clock.Advance(20 * time.Second)
 	eventually(t, "a second failed phase 2 run, in backoff", func() bool {
 		return u.e.LoopParked(u.share.ID) && runs()["error"] > 1
@@ -1434,10 +1438,10 @@ func TestSelfFenceNotOnAFileTheGroupCommitDropped(t *testing.T) {
 	}
 }
 
-// A removal loop item whose last attempt failed at the store and which then
-// finishes leaves the loop's failing set: the loop retries it no more, so a
+// A removal queue item whose last attempt failed at the store and which then
+// finishes leaves the queue's failing set: the queue retries it no more, so a
 // quiet node does not fence a minute later.
-func TestSelfFenceNotOnARemovalTheLoopFinished(t *testing.T) {
+func TestSelfFenceNotOnARemovalThatFinished(t *testing.T) {
 	u := newFenceUnit(t)
 	a := u.create(t, "a")
 	u.fault(t, everyUpdate(sim.FaultAction{Err: errInjected}))
@@ -1449,9 +1453,12 @@ func TestSelfFenceNotOnARemovalTheLoopFinished(t *testing.T) {
 	if err := <-ran; !errors.Is(err, errInjected) {
 		t.Fatalf("the item's prune over a failing store: %v, want the injected failure", err)
 	}
-	eventually(t, "the removal loop idle after the item", func() bool { return u.e.LoopParked(u.share.ID) })
+
+	eventually(t, "the removal queue idle after the item", func() bool {
+		return u.e.LoopParked(u.share.ID)
+	})
 	if _, failing := u.e.FenceBusy(); failing {
-		t.Error("removal loop failing at the store after its item finished, want not failing")
+		t.Error("removal work failing at the store after its item finished, want not failing")
 	}
 	u.clock.Advance(time.Minute)
 	if c, ok := u.nodeFenced(); ok {
