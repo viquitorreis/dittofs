@@ -22,7 +22,9 @@ import (
 	"github.com/cubbit/dittofs/pkg/metadata"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
 	"github.com/cubbit/dittofs/pkg/metadata/kv"
+	"github.com/cubbit/dittofs/pkg/metadata/kv/kvtest"
 	"github.com/cubbit/dittofs/pkg/metadata/metadatatest"
+	"github.com/cubbit/dittofs/pkg/sim"
 	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 	"github.com/cubbit/dittofs/pkg/workqueue"
 )
@@ -46,7 +48,8 @@ type workRig struct {
 	*bubble
 
 	fs     *metadatatest.FS
-	db     kv.KV // the store's, for a test to damage a record
+	db     kv.KV           // the store's, for a test to damage a record
+	slow   *kvtest.FaultKV // the store's, for a test to delay its transactions
 	dog    *monitor.Watchdog
 	logs   logRecorder
 	shares []engine.Share // the store's shares; a test starts or binds each
@@ -60,6 +63,7 @@ type workRig struct {
 	onSend    func(context.Context, workSend)
 	onRebuild func(entity.ShardID)
 	onRun     func()
+	onItems   func(source string, items []workqueue.Item) // onRun, told what the run was handed
 	onDropped func()
 	removeErr error // what the store's Remove answers, when set
 }
@@ -74,7 +78,7 @@ func workBubble(
 ) {
 	t.Helper()
 
-	fs, faults := bubbleFS(t)
+	fs, faults, slow := slowBubbleFS(t)
 	db := newOutsideKV(t, faults)
 	shares := []engine.Share{bubbleShare(t, fs)}
 
@@ -96,6 +100,7 @@ func workBubble(
 		r := &workRig{
 			fs:     fs,
 			db:     db,
+			slow:   slow,
 			logs:   newLogRecorder(),
 			shares: shares,
 		}
@@ -197,11 +202,15 @@ func (r *workRig) running(_ context.Context, source string, items []workqueue.It
 		r.ran = append(r.ran, items...)
 	}
 
-	f := r.onRun
+	f, onItems := r.onRun, r.onItems
 	r.mu.Unlock()
 
 	if f != nil {
 		f()
+	}
+
+	if onItems != nil {
+		onItems(source, items)
 	}
 }
 
@@ -2035,6 +2044,237 @@ func TestAnAgeTickOffersTheOldestFilesOfEachShare(t *testing.T) {
 			t.Errorf("the tick at 6 s made %d posts, want 6", got)
 		}
 	})
+}
+
+// A share with 100 times the due files its part of the queue holds does not
+// keep another share's file waiting while a run slot is free, even when none of
+// its own runs ends: a tick offers it by its maximum age, and every tick after
+// that while it stays dirty. The room of 2 keeps slots free here: how two
+// shares split the slots is the work scheduler's own rule and tests.
+func TestAHugeBacklogDoesNotDelayAnotherSharesFile(t *testing.T) {
+	workBubble(t, 2, func(t *testing.T, r *workRig) {
+		const room = 2 // entries of each share
+
+		busy, other := r.aged(0, 4*time.Second), r.aged(1, 4*time.Second)
+		backlog := map[journal.FileID]bool{}
+		release := newGate(t)
+
+		r.e.SetWorkTotals(2*room, 0)
+
+		// The busy share first: a tick that ended at its refusal would then
+		// rarely reach the other one.
+		r.start(t, busy)
+		r.bind(t, other)
+
+		for range 100 * room {
+			backlog[r.small(t, busy)] = true
+		}
+
+		// Told by the file: under a wrong tenant the backlog is held all the same.
+		r.set(func() {
+			r.onItems = func(_ string, items []workqueue.Item) {
+				if slices.ContainsFunc(items, func(it workqueue.Item) bool {
+					return backlog[journal.NewFileID(it.Key.ID)]
+				}) {
+					<-release.release
+				}
+			}
+		})
+
+		refused := func() uint64 {
+			return r.e.Stats().Journals[bubbleDevice].Work[offloadSource][busy.Shard].Dropped
+		}
+
+		for range 4 {
+			r.step(time.Second)
+		}
+
+		if got := refused(); got != 1 {
+			t.Fatalf("the busy share was refused %d posts by the tick at 4 s, want 1", got)
+		}
+
+		lone := r.small(t, other)
+
+		for range 5 {
+			r.step(time.Second)
+		}
+
+		before := r.delivered(other)[lone]
+		if before == 0 {
+			t.Fatal("the lone file did not reach the upload within its maximum age and a tick")
+		}
+
+		for i := range 40 {
+			was := refused()
+
+			r.step(time.Second)
+
+			if got := r.delivered(other)[lone]; got != before+i+1 {
+				t.Fatalf("tick %d after: the lone file reached the upload %d times, want %d",
+					i+1, got, before+i+1)
+			}
+
+			if got := refused() - was; got != 1 {
+				t.Fatalf("tick %d after: the busy share was refused %d posts, want 1", i+1, got)
+			}
+		}
+	})
+}
+
+// Hundreds of releases, none of whose runs ends, take no room and no run from
+// the uploads on a slow store: a new file in the same share and one in another
+// reach the upload by their maximum age.
+func TestADeletionStormDoesNotDelayANewFile(t *testing.T) {
+	const (
+		room     = 4 // entries of each share in each source
+		releases = 100 * room
+		slowness = 100 * time.Millisecond // ten times a slow store's 10 ms
+	)
+
+	var batches *gate // of the releases, made inside the bubble
+
+	workBubble(t, 2, func(t *testing.T, r *workRig) {
+		storm, other := r.aged(0, 4*time.Second), r.aged(1, 4*time.Second)
+		batches = newGate(t)
+		misposted := newGate(t)
+
+		settings := enginetest.Settings
+		settings.RemovalRescan = time.Second
+
+		if err := r.e.Apply(settings); err != nil {
+			t.Fatal(err)
+		}
+
+		r.e.SetWorkTotals(2*room, 2*room)
+		r.set(func() {
+			r.onItems = func(source string, items []workqueue.Item) {
+				if source == offloadSource && items[0].Key.Kind != engine.KindOffload {
+					<-misposted.release
+				}
+			}
+		})
+		r.start(t, storm, other)
+
+		for i := range releases {
+			r.release(t, storm, fmt.Sprintf("released%d", i))
+		}
+
+		// Read before the clock moves: a rescan would post the refused ones again.
+		removals := r.e.Stats().Journals[bubbleDevice].Work[removalSource]
+		if got := removals[storm.Shard].Dropped; got != releases-room {
+			t.Errorf("the removal source refused %d releases, want %d", got, releases-room)
+		}
+
+		same, another := r.create(t, storm), r.create(t, other)
+
+		delay, err := sim.NewSchedule(1, r.clock,
+			sim.Rule{
+				Op:     kvtest.OpUpdate,
+				Key:    "*",
+				Action: sim.FaultAction{Delay: slowness},
+			},
+			sim.Rule{
+				Op:     kvtest.OpView,
+				Key:    "*",
+				Action: sim.FaultAction{Delay: slowness},
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		r.slow.SetFault(delay)
+
+		// The transactions under way end only as the clock moves, and Close joins
+		// them.
+		quick := sync.OnceFunc(func() {
+			r.slow.SetFault(nil)
+			r.step(slowness)
+		})
+		defer quick()
+
+		if err := errors.Join(r.write(storm, same, 1), r.write(other, another, 1)); err != nil {
+			t.Fatal(err)
+		}
+
+		for range 5 * time.Second / slowness {
+			r.step(slowness)
+		}
+
+		if got := r.e.Stats().RemovalsPending; got == 0 {
+			t.Error("no release is pending, so nothing was there to delay the new files")
+		}
+
+		uploads := r.e.Stats().Journals[bubbleDevice].Work[offloadSource]
+		for _, share := range []engine.Share{storm, other} {
+			if got := uploads[share.Shard].Dropped; got != 0 {
+				t.Errorf("the offload source refused %d posts of shard %d, want none", got, share.Shard)
+			}
+		}
+
+		if r.delivered(storm)[journal.NewFileID(same)] == 0 {
+			t.Error("the new file in the share of the releases did not reach the upload in time")
+		}
+
+		if r.delivered(other)[journal.NewFileID(another)] == 0 {
+			t.Error("the new file in the other share did not reach the upload in time")
+		}
+
+		batches.open()
+		quick()
+
+		// A rescan a second finds what the queue refused, a few files each time.
+		for range releases {
+			if r.e.Stats().RemovalsPending == 0 {
+				break
+			}
+
+			r.step(time.Second)
+		}
+
+		for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+			context.Background(),
+			storm.ID,
+			uint64(storm.Shard),
+			entity.FileID{},
+			entity.JournalVersion{},
+		) {
+			t.Fatalf("a release never ended: %+v, %v", u, err)
+		}
+	}, onResume(func(
+		ctx context.Context,
+		next heldResume,
+		s entity.ShareID,
+		f entity.FileID,
+	) (bool, error) {
+		<-batches.release
+
+		return next.Resume(ctx, s, f)
+	}))
+}
+
+// release writes a byte to a new file of share s, the store's first, takes its
+// name away and releases it, up to where its batches wait.
+func (r *workRig) release(t *testing.T, s engine.Share, name string) {
+	t.Helper()
+
+	ctx := context.Background()
+	_, made := r.fs.Create(t, r.fs.Admin, r.fs.Root, name, metadata.Regular(0o644))
+
+	if err := r.write(s, made.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	ns := r.fs.Store.Namespace()
+	if _, err := ns.Unlink(ctx, r.fs.Admin, r.fs.Root, []byte(name), nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if retry, err := r.e.Delete(ctx, s.ID, made.ID); retry != nil || err != nil {
+		t.Fatalf("Delete = %v, %v, want it done", retry, err)
+	}
+
+	synctest.Wait()
 }
 
 // Whatever events are lost, each dirty file is offered by the first age tick

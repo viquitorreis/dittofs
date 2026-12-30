@@ -51,12 +51,22 @@ var (
 func bubbleFS(t *testing.T) (*metadatatest.FS, *kvtest.FaultKV) {
 	t.Helper()
 
-	var faults *kvtest.FaultKV
+	fs, faults, _ := slowBubbleFS(t)
 
-	fs := metadatatest.NewFS(t, func(tb testing.TB) kv.KV {
+	return fs, faults
+}
+
+// slowBubbleFS is bubbleFS with a second wrapper, slow, which a transaction
+// passes in its caller's goroutine: a delay it is given on update and view waits
+// inside the bubble, where one given to faults would wait outside it and hang.
+func slowBubbleFS(t *testing.T) (fs *metadatatest.FS, faults, slow *kvtest.FaultKV) {
+	t.Helper()
+
+	fs = metadatatest.NewFS(t, func(tb testing.TB) kv.KV {
 		faults = kvtest.NewFaultKV(memKV(tb))
+		slow = kvtest.NewFaultKV(newOutsideKV(tb, faults))
 
-		return newOutsideKV(tb, faults)
+		return slow
 	})
 
 	err := fs.Store.RecordJournal(t.Context(), bubbleJournal, bubbleNode, entity.JournalDir(bubbleDevice))
@@ -64,7 +74,7 @@ func bubbleFS(t *testing.T) (*metadatatest.FS, *kvtest.FaultKV) {
 		t.Fatal(err)
 	}
 
-	return fs, faults
+	return fs, faults, slow
 }
 
 // outsideKV runs each transaction of another kv.KV on a goroutine outside any
