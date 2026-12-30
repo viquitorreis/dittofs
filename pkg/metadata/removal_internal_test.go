@@ -36,11 +36,27 @@ func (f *cfix) remove(file entity.FileID, op RemoveOp) {
 	}
 }
 
+// resume runs the file's removals to their end, as the holder of the source of
+// a clone among them.
 func (f *cfix) resume(file entity.FileID) {
 	f.t.Helper()
-	if _, err := f.s.Content().Resume(context.Background(), f.share, file); err != nil {
+
+	held := f.cloneNotDone(file)
+	if _, err := f.s.Content().Resume(context.Background(), f.share, file, held); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// cloneNotDone is the version of the file's clone not done, zero with none.
+func (f *cfix) cloneNotDone(file entity.FileID) (held entity.JournalVersion) {
+	f.t.Helper()
+	for _, m := range f.removals(file) {
+		if m.Kind == entity.RemoveClone && !m.Done {
+			held = m.Version
+		}
+	}
+
+	return held
 }
 
 func (f *cfix) removals(file entity.FileID) []entity.Removal {
@@ -271,7 +287,13 @@ func TestRemovalBatches(t *testing.T) {
 	for {
 		var more bool
 		if err := f.s.kv.Update(context.Background(), func(tx kv.Txn) (err error) {
-			more, err = f.s.resumeBatch(tx, f.share, file, new([]entity.Extent))
+			more, err = f.s.resumeBatch(
+				tx,
+				f.share,
+				file,
+				entity.JournalVersion{},
+				new([]entity.Extent),
+			)
 			return err
 		}); err != nil {
 			t.Fatal(err)
@@ -328,13 +350,23 @@ func TestResumeReportsWhetherItAdvanced(t *testing.T) {
 		want bool
 	}{{1, true}, {0, false}} {
 		ok = c.ok
-		advanced, err := f.s.Content().Resume(context.Background(), f.share, file)
+		advanced, err := f.s.Content().Resume(
+			context.Background(),
+			f.share,
+			file,
+			entity.JournalVersion{},
+		)
 		if err == nil || advanced != c.want {
 			t.Errorf("a Resume cut after %d batches: advanced %v, %v; want %v and the cut", c.ok, advanced, err, c.want)
 		}
 	}
 	ok = -1
-	if _, err := f.s.Content().Resume(context.Background(), f.share, file); err != nil {
+	if _, err := f.s.Content().Resume(
+		context.Background(),
+		f.share,
+		file,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 	if refs := f.refs(file); len(refs) != 0 {
@@ -400,7 +432,13 @@ func TestHoleCredit(t *testing.T) {
 				}
 				f.checkUsage()
 				if err := f.s.kv.Update(context.Background(), func(tx kv.Txn) (err error) {
-					more, err = f.s.resumeBatch(tx, f.share, file, new([]entity.Extent))
+					more, err = f.s.resumeBatch(
+						tx,
+						f.share,
+						file,
+						entity.JournalVersion{},
+						new([]entity.Extent),
+					)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -845,10 +883,19 @@ func TestHoleCreditOtherPaths(t *testing.T) {
 				}
 				return n
 			}
+
+			held := f.cloneNotDone(file)
+
 			for more := true; more; {
 				before, was := f.get(file), doneCount()
 				if err := f.s.kv.Update(context.Background(), func(tx kv.Txn) (err error) {
-					more, err = f.s.resumeBatch(tx, f.share, file, new([]entity.Extent))
+					more, err = f.s.resumeBatch(
+						tx,
+						f.share,
+						file,
+						held,
+						new([]entity.Extent),
+					)
 					return err
 				}); err != nil {
 					t.Fatal(err)
@@ -1011,7 +1058,7 @@ func TestBatchLoopsStopOnCancelWhenNothingLands(t *testing.T) {
 			f.remove(file, truncate(2, 0))
 			f.s.SetKeyBudget(batchItemKeys + 4)
 			return func(ctx context.Context) error {
-				_, err := f.s.Content().Resume(ctx, f.share, file)
+				_, err := f.s.Content().Resume(ctx, f.share, file, entity.JournalVersion{})
 				return err
 			}
 		}},

@@ -1812,11 +1812,16 @@ type fencedContent struct {
 	crashed *atomic.Bool
 }
 
-func (c fencedContent) Resume(ctx context.Context, share entity.ShareID, file entity.FileID) (bool, error) {
+func (c fencedContent) Resume(
+	ctx context.Context,
+	share entity.ShareID,
+	file entity.FileID,
+	held entity.JournalVersion,
+) (bool, error) {
 	if c.crashed.Load() {
 		return false, errCrashed
 	}
-	return c.Content.Resume(ctx, share, file)
+	return c.Content.Resume(ctx, share, file, held)
 }
 
 func (c fencedContent) PruneRemovals(ctx context.Context, share entity.ShareID, file entity.FileID, atOrBelow entity.JournalVersion) error {

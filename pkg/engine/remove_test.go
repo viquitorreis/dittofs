@@ -486,7 +486,7 @@ func (x *conflictingRemove) remove(ctx context.Context, next engine.Existence, s
 
 // retriedTruncate truncates f to size with its phase 1 conflictingRemove,
 // staging a write of [off, off+n) above it while phase 1 retries, and
-// returns once the loop retried phase 1 at least once, with the truncate's
+// returns once the queue retried phase 1 at least once, with the truncate's
 // version.
 func (u *unit) retriedTruncate(t *testing.T, x *conflictingRemove, f entity.FileID, size, off int64, n int) journal.Version {
 	t.Helper()
@@ -496,7 +496,7 @@ func (u *unit) retriedTruncate(t *testing.T, x *conflictingRemove, f entity.File
 		t.Fatalf("a conflictingRemove truncate: %v, want ErrDelay(DelayConflict)", err)
 	}
 	u.write(t, f, off, fill(n, 'b'))
-	u.until(t, "the loop retrying phase 1", func() bool { return x.calls.Load() >= 2 })
+	u.until(t, "the queue retrying phase 1", func() bool { return x.calls.Load() >= 2 })
 	p := u.e.Pending(f)
 	if len(p) < 2 || p[len(p)-2].Len != 0 {
 		t.Fatalf("pending %+v, want the truncate and the write above it last", p)
@@ -684,9 +684,9 @@ func TestARemovalRefusedForAnOperationBelowItEnds(t *testing.T) {
 	}
 }
 
-// The removal loop's store calls, a retried phase 1 among them, carry the
+// The removal queue's store calls, a retried phase 1 among them, carry the
 // retrying-owner mark; the call's own first try does not.
-func TestTheRemovalLoopsStoreCallsCarryTheRetryingOwnerMark(t *testing.T) {
+func TestARemovalRunsStoreCallsCarryTheRetryingOwnerMark(t *testing.T) {
 	var on atomic.Bool // each Remove conflicts while on
 	var mu sync.Mutex
 	var marked []bool // for each Remove, whether its context carries the mark
@@ -704,18 +704,18 @@ func TestTheRemovalLoopsStoreCallsCarryTheRetryingOwnerMark(t *testing.T) {
 	on.Store(true)
 	_ = u.e.Truncate(t.Context(), u.share.ID, f, 4)
 	on.Store(false)
-	u.until(t, "the loop committing phase 1", func() bool { return !u.e.GuardHeld(f) })
+	u.until(t, "the queue committing phase 1", func() bool { return !u.e.GuardHeld(f) })
 	mu.Lock()
 	defer mu.Unlock()
 	if len(marked) < 2 {
-		t.Fatalf("%d Remove calls, want the call's try and the loop's", len(marked))
+		t.Fatalf("%d Remove calls, want the call's try and the queue's", len(marked))
 	}
 	if marked[0] {
 		t.Error("the call's own phase 1 is marked as a retrying owner's")
 	}
 	for i, m := range marked[1:] {
 		if !m {
-			t.Errorf("the loop's Remove %d is not marked as a retrying owner's", i+1)
+			t.Errorf("the queue's Remove %d is not marked as a retrying owner's", i+1)
 		}
 	}
 }

@@ -188,7 +188,7 @@ func TestAClonesHoldSpansItsPhase2(t *testing.T) {
 	}
 	u = clonedUnitWith(t, unitConfig{unbound: true, deps: []func(*engine.Deps){
 		func(d *engine.Deps) { d.Holds = h },
-		onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+		onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 			check("Resume")
 			if file == dst && !u.holdsSource(t, src) {
 				mu.Lock()
@@ -387,7 +387,7 @@ func TestALoopEndReleasesTheClonesHold(t *testing.T) {
 	var dst entity.FileID
 	entered, open := make(chan struct{}), make(chan struct{})
 	u := clonedUnit(t, func(d *engine.Deps) { d.Holds = h },
-		onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+		onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 			if file != dst {
 				return next.Resume(ctx, s, file)
 			}
@@ -404,20 +404,31 @@ func TestALoopEndReleasesTheClonesHold(t *testing.T) {
 	hold := u.holdOf(t, h, src, dst)
 	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
 	<-entered
-	if err := u.e.DropShare(t.Context(), u.rec, u.share.ID); err != nil {
+
+	dropped := make(chan error, 1)
+	waits := joinOf(u.e, "a removal batch")
+
+	go func() {
+		dropped <- u.e.DropShare(context.Background(), u.rec, u.share.ID)
+	}()
+
+	reached(t, waits, dropped)
+	close(open)
+
+	if err := returned(t, "the drop", dropped); err != nil {
 		t.Fatal(err)
 	}
-	close(open)
+
 	if err := u.answered(t, "the dropped clone", errc); !errors.Is(err, vfserr.ErrUnavailable) {
 		t.Errorf("a clone of a dropped share: %v, want ErrUnavailable", err)
 	}
 	u.released(t, src, hold())
 }
 
-// A clone whose loop ends while its Release fails, its phase 2 done and the
-// clone answered, releases the hold once more at the loop's end. The loop
+// A clone whose queue closes while its Release fails, its phase 2 done and the
+// clone answered, releases the hold once more at its end. A run
 // retries only as the clock moves, and the clock stands still from the
-// first failure to the loop's end, so only the loop's end can release it.
+// first failure to the end, so only the end can release it.
 func TestALoopEndRetriesAFailedRelease(t *testing.T) {
 	h := &faultHolds{}
 	var failing atomic.Bool
@@ -447,9 +458,10 @@ func TestALoopEndRetriesAFailedRelease(t *testing.T) {
 	<-failed
 	failing.Store(false)
 	if !u.holdsSource(t, src) {
-		t.Fatal("the hold was released before the loop's end")
+		t.Fatal("the hold was released before the queue's end")
 	}
-	u.e.StopRemovalLoops()
+
+	u.e.StopRemovalWork()
 	u.released(t, src, hold())
 }
 
@@ -484,7 +496,7 @@ func TestAStalledClonePhase2KeepsItsRegistrations(t *testing.T) {
 	if err := u.answered(t, "the clone", errc); err != nil {
 		t.Fatalf("Clone: %v", err)
 	}
-	// The clone is answered inside the item's run, and the loop clears the
+	// The clone is answered inside the item's run, and the list clears the
 	// condition once the run returns, so the clear is awaited, not read.
 	u.until(t, "removal_stalled cleared once phase 2 succeeded", func() bool {
 		return logged(logs, slog.LevelInfo, "removal_stalled cleared", dst) && !u.e.RemovalStalled(dst)
@@ -555,7 +567,7 @@ func TestASourceUnlinkedBeforeTheHoldIsReleasedAfterTheClone(t *testing.T) {
 			}
 			var dst entity.FileID
 			u := clonedUnit(t, func(d *engine.Deps) { d.Holds = h },
-				onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+				onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 					if file == dst && held.Load() {
 						return false, errors.New("an injected phase 2 failure")
 					}
@@ -579,7 +591,9 @@ func TestASourceUnlinkedBeforeTheHoldIsReleasedAfterTheClone(t *testing.T) {
 				t.Fatalf("the release of the cloning source: %v, %v; want it pending", ch, err)
 			}
 			ran := u.e.LoopSteps(u.share.ID)
-			u.until(t, "the loop running on", func() bool { return u.e.LoopSteps(u.share.ID) > ran+2 })
+			u.until(t, "the queue running on", func() bool {
+				return u.e.LoopSteps(u.share.ID) > ran+2
+			})
 			select {
 			case got := <-ch:
 				t.Fatalf("the pending release answered %v while the clone was held", got)
@@ -624,7 +638,7 @@ func TestASourceUnlinkedDuringPhase2IsAnOrphanAfterRelease(t *testing.T) {
 	var dst entity.FileID
 	entered, open := make(chan struct{}), make(chan struct{})
 	u := clonedUnit(t,
-		onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+		onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 			if file == dst {
 				select { // the first Resume of dst waits; its run then finishes the clone
 				case <-entered:
@@ -682,7 +696,7 @@ func TestRemovalsOfACloningDestinationWaitForIt(t *testing.T) {
 	entered, open := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	u := clonedUnit(t, func(d *engine.Deps) { x.Content = d.Content; d.Content = x },
-		onResume(func(ctx context.Context, next engine.Content, s entity.ShareID, file entity.FileID) (bool, error) {
+		onResume(func(ctx context.Context, next heldResume, s entity.ShareID, file entity.FileID) (bool, error) {
 			if file == dst {
 				once.Do(func() { close(entered) })
 				<-open

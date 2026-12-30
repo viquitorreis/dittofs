@@ -84,13 +84,9 @@ type opened struct {
 	// stranded is the tags step 5 stranded, which the salvage rounds export.
 	stranded []journal.ShareTag
 
-	// removals are the items steps 3 and 4 found, posted to their journal's
-	// loop once the table is published.
+	// removals are the work steps 3 and 4 found, listed for their journal's
+	// removal source once the table is published.
 	removals []queuedRemoval
-
-	// rebuilt are the clones step 4 rebuilt, each started once the table
-	// is published.
-	rebuilt []func()
 
 	// undoRebuilds takes back, in reverse, what the rebuilt clones put on the
 	// files: their registrations and the destination's guard and entry. A
@@ -564,7 +560,7 @@ func (e *Engine) retryInterval(dir string) time.Duration {
 //
 // The closed state Close sets is checked before the open, and again under the
 // lifecycle mutex before anything is published, so a retry inside Open when
-// Close begins starts no group commit and no removal loop after Close stopped
+// Close begins starts no group commit and no work scheduler after Close stopped
 // them (RFC 8 §2.5 stop steps 2 and 3: no background work outlives a
 // component it uses). The mutex covers only that check and the publish;
 // what the retry opened is closed after it is released, never across I/O

@@ -117,3 +117,7 @@ type UnfinishedRemoval struct {
 // durable open of it or of one of its streams, or no pending release
 // recorded. The release changes nothing.
 var ErrFileHeld = errors.New("metadata: file still held")
+
+// ErrCloneNotHeld is a Resume that met a clone not done whose source its
+// caller does not hold. The clone's removal is as it was.
+var ErrCloneNotHeld = errors.New("metadata: the file's unfinished clone is not the caller's")

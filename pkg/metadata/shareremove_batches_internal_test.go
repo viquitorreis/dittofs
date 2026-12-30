@@ -627,7 +627,7 @@ func TestDeleteShareWaitsForAnotherSharesClone(t *testing.T) {
 	if err := cp.DeleteShare(ctx, f.share, entity.SnapshotsDelete, sh.Generation); !merrs.IsConflictError(err) {
 		t.Fatalf("removing a clone's source share while the clone runs: %v, want a conflict", err)
 	}
-	if _, err := f.s.Content().Resume(ctx, other.ID, dst); err != nil {
+	if _, err := f.s.Content().Resume(ctx, other.ID, dst, op.Version); err != nil {
 		t.Fatal(err)
 	}
 	if err := cp.DeleteShare(ctx, f.share, entity.SnapshotsDelete, sh.Generation); err != nil {

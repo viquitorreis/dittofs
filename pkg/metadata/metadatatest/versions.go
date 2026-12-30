@@ -70,7 +70,7 @@ func testExistenceVersions(t *testing.T, kvo Opener) {
 	// still listed.
 	resume := func(f *fs, file entity.File) {
 		f.t.Helper()
-		must(f.t, errOf(f.s.Content().Resume(ctx, f.share.ID, file.ID)))
+		must(f.t, errOf(f.s.Content().Resume(ctx, f.share.ID, file.ID, entity.JournalVersion{})))
 		us := listed(f, file)
 		for _, u := range us {
 			if !u.Removal.Done {

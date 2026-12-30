@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -48,7 +49,7 @@ func newResumeLog() *resumeLog {
 
 func (x *resumeLog) resume(
 	ctx context.Context,
-	next engine.Content,
+	next heldResume,
 	s entity.ShareID,
 	f entity.FileID,
 ) (bool, error) {
@@ -134,8 +135,15 @@ func (u *unit) cut(t *testing.T, f entity.FileID, size int64) {
 func (u *unit) removalWork(t *testing.T) workqueue.Stats {
 	t.Helper()
 
-	for _, j := range u.e.Stats().Journals {
-		if st, ok := j.Work[removalSource][u.share.Shard]; ok {
+	return removalWorkOf(t, u.e, u.share)
+}
+
+// removalWorkOf is what e's removal source holds of share sh.
+func removalWorkOf(t *testing.T, e *engine.Engine, sh engine.Share) workqueue.Stats {
+	t.Helper()
+
+	for _, j := range e.Stats().Journals {
+		if st, ok := j.Work[removalSource][sh.Shard]; ok {
 			return st
 		}
 	}
@@ -539,9 +547,25 @@ func TestABindFinishesTheRemovalsLeftInTheStore(t *testing.T) {
 	}
 }
 
+// A Bind that cannot list the share's removals refuses the share with that
+// error: bound, their space would never be given back until a restart.
+func TestAListingErrorRefusesTheBind(t *testing.T) {
+	r := newRig(t)
+	late := r.sibling(t, "late")
+	boom := errors.New("an injected listing failure")
+
+	r.begin(t)
+
+	r.content.listErr = boom
+
+	if err := r.e.Bind(t.Context(), late); !errors.Is(err, boom) {
+		t.Errorf("Bind = %v, want the listing failure", err)
+	}
+}
+
 // damage makes the record at key read value, nil a record that is missing,
-// until the test ends.
-func (r *rig) damage(t *testing.T, key, value []byte) {
+// until repair or the test's end.
+func (r *rig) damage(t *testing.T, key, value []byte) (repair func()) {
 	t.Helper()
 
 	var record []byte
@@ -574,6 +598,14 @@ func (r *rig) damage(t *testing.T, key, value []byte) {
 			t.Error(err)
 		}
 	})
+
+	return func() {
+		t.Helper()
+
+		if err := set(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // hasRecord reports whether the store holds a record at key.
@@ -710,10 +742,12 @@ func TestABadRecordOfAFileAtBindAndItsOtherRemovals(t *testing.T) {
 // A clone found not done as its destination's share is bound at run time runs
 // none of its batches, since nothing holds its source: neither alone nor
 // beside a removal whose record is missing, whichever the index lists first.
+// An older truncate of the file finishes, and the stall still names the clone.
 func TestACloneFoundAtBindRunsNoBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		clone, missing uint64
+		truncate       uint64
 	}{
 		{
 			name:  "alone",
@@ -729,36 +763,28 @@ func TestACloneFoundAtBindRunsNoBatch(t *testing.T) {
 			clone:   9,
 			missing: 8,
 		},
+		{
+			name:     "after a truncate",
+			clone:    9,
+			truncate: 8,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRig(t)
 			late := r.sibling(t, "late")
-			src, f := r.fileIn(t, late, "src"), r.fileIn(t, late, "f")
-			r.commitSize(t, late.ID, src, 8192)
+			f := r.fileIn(t, late, "f")
 			r.commitSize(t, late.ID, f, 8192)
-
-			clone := metadata.CloneOp{
-				Share:   late.ID,
-				File:    f,
-				Version: entity.VersionOf(tc.clone),
-				Time:    committed,
-				Spec: entity.CloneSpec{
-					SrcShare: late.ID,
-					Src:      src,
-					DstOff:   8192,
-					Len:      4096,
-					AsOf:     entity.VersionOf(1),
-				},
-			}
 
 			if tc.missing > 0 {
 				r.damage(t, removalEntry(late, f, entity.VersionOf(tc.missing)), []byte{})
 			}
 
-			if err := r.fs.Store.Existence().Clone(t.Context(), clone, nil); err != nil {
-				t.Fatal(err)
+			truncate := entity.VersionOf(tc.truncate)
+			if tc.truncate > 0 {
+				r.truncateAt(t, late.ID, f, truncate)
 			}
 
+			r.leftClone(t, late, f, entity.VersionOf(tc.clone))
 			r.begin(t)
 			r.run()
 
@@ -768,14 +794,395 @@ func TestACloneFoundAtBindRunsNoBatch(t *testing.T) {
 
 			r.fiveRuns(t, late)
 
-			if n := r.content.resumed(f); n != 0 {
-				t.Errorf("the clone's file ran %d phase 2, want 0", n)
-			}
+			r.wantCloneLeft(t, late, f, entity.RemoveClone)
 
-			if !r.e.RemovalStalled(f) {
-				t.Error("the file is not removal_stalled after 5 runs")
+			if tc.truncate > 0 && !r.removalDone(t, late, f, truncate) {
+				t.Error("the truncate older than the clone is not done")
 			}
 		})
+	}
+}
+
+// removalDone reports whether the batches of f's removal at version v are done.
+func (r *rig) removalDone(
+	t *testing.T,
+	sh engine.Share,
+	f entity.FileID,
+	v entity.JournalVersion,
+) bool {
+	t.Helper()
+
+	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		sh.ID,
+		uint64(sh.Shard),
+	) {
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if u.File == f && u.Version == v {
+			return u.Removal.Done
+		}
+	}
+
+	return true
+}
+
+// leftClone writes phase 1 of a clone, at version v, of a new file of share sh
+// onto the end of f, a file of 8192 bytes of the same share, through the store:
+// what a crash leaves of a clone for the next start.
+func (r *rig) leftClone(t *testing.T, sh engine.Share, f entity.FileID, v entity.JournalVersion) {
+	t.Helper()
+
+	src := r.fileIn(t, sh, "source of "+fname(f))
+	r.commitSize(t, sh.ID, src, 8192)
+
+	op := metadata.CloneOp{
+		Share:   sh.ID,
+		File:    f,
+		Version: v,
+		Time:    committed,
+		Spec: entity.CloneSpec{
+			SrcShare: sh.ID,
+			Src:      src,
+			DstOff:   8192,
+			Len:      4096,
+			AsOf:     entity.VersionOf(1),
+		},
+	}
+	if err := r.fs.Store.Existence().Clone(t.Context(), op, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wantCloneLeft checks that no batch finished the clone left in f, and that a
+// removal_stalled of f, of a removal of one of kinds, waits for the restart it
+// needs.
+func (r *rig) wantCloneLeft(
+	t *testing.T,
+	sh engine.Share,
+	f entity.FileID,
+	kinds ...entity.RemovalKind,
+) {
+	t.Helper()
+
+	left := false
+
+	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		sh.ID,
+		uint64(sh.Shard),
+	) {
+		if err != nil { // a record the test made unreadable: the clone is another
+			continue
+		}
+
+		left = left || u.File == f && u.Removal.Kind == entity.RemoveClone && !u.Removal.Done
+	}
+
+	if !left {
+		t.Errorf("the clone into %v was finished, with nothing holding its source", f)
+	}
+
+	const why = ": engine: an unfinished clone waits for a restart to be rebuilt"
+
+	conds := r.e.Stats().Shares[sh.ID].Conditions
+
+	if !slices.ContainsFunc(conds, func(c engine.Condition) bool {
+		return c.Name == "removal_stalled" &&
+			slices.ContainsFunc(kinds, func(k entity.RemovalKind) bool {
+				return c.Detail == "file "+f.String()+", kind "+k.String()+why
+			})
+	}) {
+		t.Errorf("the conditions are %+v, want a removal_stalled of %v, kind %v%s",
+			conds, f, kinds, why)
+	}
+}
+
+// A share bound at run time with a clone not done in each of two files, one
+// more than the queue takes, forgets one of the two with its reason. A
+// truncate of that file, posted anew, runs no batch of the clone, and the file
+// says again what it waits for.
+func TestATruncateOfAForgottenCloneFileRunsNoBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		total int
+		other bool // a file of each other share takes a place of the total
+	}{
+		{
+			name:  "refused by the share's full room",
+			total: 4,
+		},
+		{
+			name:  "refused at the total",
+			total: 3,
+			other: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, withRemovalTotal(tc.total))
+			late := r.sibling(t, "late")
+			files := []entity.FileID{r.fileIn(t, late, "a"), r.fileIn(t, late, "b")}
+
+			for i, f := range files {
+				r.commitSize(t, late.ID, f, 8192)
+				r.leftClone(t, late, f, entity.VersionOf(uint64(8+i)))
+			}
+
+			listed := 1
+
+			if tc.other {
+				r.removalIn(t, r.one, "other", entity.VersionOf(2))
+				r.removalIn(t, r.two, "other", entity.VersionOf(2))
+
+				listed += 2
+			}
+
+			r.begin(t)
+			r.content.freeze(true)
+			r.run()
+
+			if err := r.e.Bind(t.Context(), late); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := r.e.RemovalsPending(); got != listed {
+				t.Fatalf("%d files listed after the Bind, want %d: one clone's was refused",
+					got, listed)
+			}
+
+			for _, f := range files {
+				err := r.e.Truncate(t.Context(), late.ID, f, 4096)
+				if !isDelay(err, vfserr.DelayCommit) {
+					t.Fatalf("Truncate = %v, want DelayCommit", err)
+				}
+			}
+
+			// The other shares gone, both files have room to run in.
+			for _, s := range []engine.Share{r.one, r.two} {
+				if err := r.e.Unbind(t.Context(), s.ID, false); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := r.e.Drop(t.Context(), s.ID, s.Tag); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			r.content.freeze(false)
+			r.fiveRuns(t, late)
+
+			for _, f := range files {
+				// The clone of one of the two is listed, the other has only its
+				// truncate left.
+				r.wantCloneLeft(t, late, f, entity.RemoveClone, entity.RemoveTruncate)
+			}
+		})
+	}
+}
+
+// A truncate or a deallocate refused for a clone only a restart finishes is that
+// file's failure alone: retried for minutes with no commit beside it, the node
+// never fences, another file's write is acknowledged, and the file stalls.
+func TestAChangeBehindALeftCloneDoesNotFenceTheNode(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		kind   entity.RemovalKind
+		change func(r *rig, s entity.ShareID, f entity.FileID) error
+	}{
+		{
+			name: "truncate",
+			kind: entity.RemoveTruncate,
+			change: func(r *rig, s entity.ShareID, f entity.FileID) error {
+				return r.e.Truncate(t.Context(), s, f, 4096)
+			},
+		},
+		{
+			name: "deallocate",
+			kind: entity.RemoveDeallocate,
+			change: func(r *rig, s entity.ShareID, f entity.FileID) error {
+				return r.e.Deallocate(t.Context(), s, f, 0, 4096)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t)
+			late := r.sibling(t, "late")
+			f, other := r.fileIn(t, late, "f"), r.fileIn(t, late, "other")
+			r.commitSize(t, late.ID, f, 8192)
+			r.leftClone(t, late, f, entity.VersionOf(8))
+			r.begin(t)
+			r.run()
+
+			if err := r.e.Bind(t.Context(), late); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.change(r, late.ID, f); !isDelay(err, vfserr.DelayCommit) {
+				t.Fatalf("the change = %v, want DelayCommit", err)
+			}
+
+			r.fiveRuns(t, late)
+			r.fiveRuns(t, late) // eight minutes of the clock in all
+
+			if err := r.writeErr(t, late.ID, other, 0); err != nil {
+				t.Errorf("a write to another file = %v, want it acknowledged", err)
+			}
+
+			if n := r.e.Stats().SelfFences; n != 0 {
+				t.Errorf("the node fenced %d times, want 0", n)
+			}
+
+			r.wantCloneLeft(t, late, f, entity.RemoveClone)
+			r.wantCloneLeft(t, late, f, tc.kind)
+		})
+	}
+}
+
+// The reason a stalled truncate gives is its latest failure's: once the store no
+// longer refuses it for a clone, its stall no longer waits for a restart.
+func TestAStalledTruncateSaysWhatItsLastRunWaitedOn(t *testing.T) {
+	var behind atomic.Bool
+
+	behind.Store(true)
+
+	u := newUnit(t, onRemove(func(
+		context.Context,
+		engine.Existence,
+		entity.ShareID,
+		entity.FileID,
+		uint64,
+		metadata.RemoveOp,
+		[]metadata.PendingOp,
+	) error {
+		if behind.Load() {
+			return entity.ErrDelay
+		}
+
+		return metadata.ErrConflict
+	}))
+	f := u.truncatable(t, "f")
+	reason := func() string {
+		c, _ := shareCondition(u.e.Stats(), u.share.ID, "removal_stalled", f)
+		_, why, _ := strings.Cut(c.Detail, "kind truncate: ")
+
+		return why
+	}
+
+	if err := u.e.Truncate(t.Context(), u.share.ID, f, 4); !isDelay(err, vfserr.DelayCommit) {
+		t.Fatalf("Truncate = %v, want DelayCommit", err)
+	}
+
+	u.idleUntil(t, "a stall naming the clone", func() bool {
+		return reason() == "engine: an unfinished clone waits for a restart to be rebuilt"
+	})
+	behind.Store(false)
+	u.idleUntil(t, "a stall naming only the retry", func() bool {
+		return reason() == "retried at its backoff"
+	})
+}
+
+// A clone whose record does not read when its share is bound is not known for
+// a clone, so its file is run. Once the record reads again those runs still
+// run no batch of it, and the file says what it waits for.
+func TestACloneUnreadableAtBindRunsNoBatchOnceItReads(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stalled bool // the file stalled on the record before it read again
+	}{
+		{
+			name: "before the stall",
+		},
+		{
+			name:    "once stalled",
+			stalled: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloneReadLater(t, tc.stalled)
+		})
+	}
+}
+
+// cloneReadLater repairs the clone's record before the file stalls on it, or
+// with stalled after.
+func cloneReadLater(t *testing.T, stalled bool) {
+	t.Helper()
+
+	r := newRig(t)
+	late := r.sibling(t, "late")
+	f := r.fileIn(t, late, "f")
+	r.commitSize(t, late.ID, f, 8192)
+	r.leftClone(t, late, f, entity.VersionOf(8))
+	repair := r.damage(t, removalRecord(late.ID, f, entity.VersionOf(8)), []byte{0xff})
+
+	r.begin(t)
+	r.run()
+
+	if err := r.e.Bind(t.Context(), late); err != nil {
+		t.Fatal(err)
+	}
+
+	r.idleSoon(t, late.ID)
+
+	if stalled {
+		r.fiveRuns(t, late)
+	}
+
+	if got := r.e.RemovalStalled(f); got != stalled {
+		t.Fatalf("the file is removal_stalled on the bad record: %v, want %v", got, stalled)
+	}
+
+	repair()
+
+	before := r.content.resumed(f)
+
+	r.fiveRuns(t, late)
+
+	if r.content.resumed(f) == before {
+		t.Fatal("the file ran no phase 2 once its record read: the test proves nothing")
+	}
+
+	r.wantCloneLeft(t, late, f, entity.RemoveClone)
+}
+
+// Two clones a start rebuilt, with room in the queue for one, both finish and
+// release their sources: the one refused is owed by memory, so it is kept and
+// runs once the other ends.
+func TestARebuiltCloneTheQueueRefusedStillFinishes(t *testing.T) {
+	r := newRig(t, withOpenState(), withRemovalTotal(2))
+	a, b := r.newFile2(t, "a"), r.newFile2(t, "b")
+	sources := map[entity.FileID]entity.FileID{
+		a: r.cloneInto(t, r.one, a, entity.VersionOf(7)).Src,
+		b: r.cloneInto(t, r.one, b, entity.VersionOf(8)).Src,
+	}
+
+	r.begin(t)
+
+	if got := removalWorkOf(t, r.e, r.one).Dropped; got == 0 {
+		t.Fatal("the queue had room for both clones: the test refuses nothing")
+	}
+
+	r.serve(t)
+	r.run()
+
+	for dst, src := range sources {
+		r.cloneDone(t, src, dst)
+	}
+
+	r.until(t, "both clones' work ended", func() bool {
+		return r.e.RemovalsPending() == 0
+	})
+
+	if got := r.unfinished(t, r.one); len(got) != 0 {
+		t.Errorf("files %v still have an unfinished removal, want none", got)
+	}
+
+	for dst, src := range sources {
+		if r.cloneSourceHeld(t, src) {
+			t.Errorf("the source of the clone into %v is still held", dst)
+		}
 	}
 }
 
@@ -809,7 +1216,7 @@ func TestARemovalListedDuringARunIsPrunedByTheNext(t *testing.T) {
 func TestAPhase2RunEndsAtTheConflictBound(t *testing.T) {
 	u := newUnit(t, onResume(func(
 		ctx context.Context,
-		_ engine.Content,
+		_ heldResume,
 		_ entity.ShareID,
 		_ entity.FileID,
 	) (bool, error) {
@@ -1124,25 +1531,24 @@ func TestADropWaitsForTheRunInFlight(t *testing.T) {
 func TestNoBatchRunsBeforeALiveClonesHold(t *testing.T) {
 	x := newResumeLog()
 	h := &faultHolds{}
-	holding, hold := make(chan struct{}), make(chan struct{})
-	release := sync.OnceFunc(func() {
-		close(hold)
-	})
-	once := sync.OnceFunc(func() {
-		close(holding)
-	})
-	h.onHold = func(context.Context) error {
-		once()
-		<-hold
 
-		return nil
+	var refused atomic.Int64
+
+	var held atomic.Bool
+
+	h.onHold = func(context.Context) error {
+		if held.Load() {
+			return nil
+		}
+
+		refused.Add(1)
+
+		return errInjected
 	}
 
 	u := clonedUnit(t, onResume(x.resume), func(d *engine.Deps) {
 		d.Holds = h
 	})
-	t.Cleanup(release)
-	u.e.SetConflictBound(time.Hour)
 
 	src := u.committedFile(t, "src", fill(mib, 's'))
 	dst := u.committedFile(t, "dst", fill(mib, 'd'))
@@ -1151,25 +1557,21 @@ func TestNoBatchRunsBeforeALiveClonesHold(t *testing.T) {
 	u.cut(t, dst, 4096)
 	u.idle(t)
 
-	answer := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
-
-	<-holding
-
 	before := x.of(dst)
 	x.fail(false, dst)
 
-	// Each run of the file while the clone waits must leave its batches.
-	steps := u.e.LoopSteps(u.share.ID)
+	answer := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
 
-	u.until(t, "three runs of the file behind the clone", func() bool {
-		return u.e.LoopSteps(u.share.ID) >= steps+3
+	// Each run of the file whose hold is refused must leave its batches.
+	u.until(t, "three runs of the file with the hold refused", func() bool {
+		return refused.Load() >= 3
 	})
 
 	if got := x.of(dst) - before; got != 0 {
 		t.Errorf("%d batches of the destination ran before the clone's hold, want 0", got)
 	}
 
-	release()
+	held.Store(true)
 
 	if err := u.answered(t, "the clone", answer); err != nil {
 		t.Fatal(err)

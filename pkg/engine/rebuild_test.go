@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,7 +103,7 @@ func (r *rig) writeErr(t *testing.T, s entity.ShareID, f entity.FileID, off int6
 	return err
 }
 
-// until advances the rig's clock past the loop's backoff until cond holds.
+// until advances the rig's clock past the queue's backoff until cond holds.
 func (r *rig) until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -111,6 +112,7 @@ func (r *rig) until(t *testing.T, what string, cond func() bool) {
 			t.Fatalf("never: %s", what)
 		}
 		r.clock.Advance(time.Second)
+		r.e.WakeQueues()
 		time.Sleep(time.Millisecond)
 	}
 }
@@ -343,6 +345,87 @@ func TestARebuiltCloneWaitingForItsSourceRaisesRemovalStalled(t *testing.T) {
 	m.cloneDone(t, m.src, m.dst)
 }
 
+// A rebuilt clone that waited long for its source's shard goes on within ten
+// seconds of the shard being served, and writes into its source with it.
+func TestARebuiltCloneGoesOnSoonAfterItsSourceIsServed(t *testing.T) {
+	m := newRemovalCrash(t, false)
+	m.begin(t)
+	m.run()
+
+	step := func() {
+		if err := m.e.Idle(t.Context(), m.one.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		m.clock.Advance(time.Second)
+
+		if err := m.e.Idle(t.Context(), m.one.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Each try waits out the conflict bound on the real clock.
+	m.e.SetConflictBound(10 * time.Millisecond)
+
+	// By then an offload's wait has reached its cap.
+	for range 70 {
+		step()
+	}
+
+	m.e.SetConflictBound(time.Minute)
+
+	if err := m.writeErr(t, m.one.ID, m.src, 0); !isDelay(err, vfserr.DelayClone) {
+		t.Fatalf("a write into the source before its shard is served: %v, want DelayClone", err)
+	}
+
+	m.serve(t)
+
+	for range 10 {
+		step()
+	}
+
+	if err := m.writeErr(t, m.one.ID, m.src, 0); err != nil {
+		t.Errorf("a write into the source 10s after its shard is served: %v, want it taken", err)
+	}
+}
+
+// Once its source's shard is served, a rebuilt clone whose phase 2 then fails
+// raises removal_stalled again, no longer saying it waits for the shard: that
+// would send the operator after the wrong cause.
+func TestARebuiltCloneOnceServedNoLongerSaysItWaits(t *testing.T) {
+	const waits = "waiting for its source shard"
+
+	m := newRemovalCrash(t, false)
+	m.begin(t)
+	m.run()
+
+	// stalled is what removal_stalled says of the share, "" when not raised.
+	stalled := func() string {
+		for _, c := range m.e.Stats().Shares[m.one.ID].Conditions {
+			if c.Name == "removal_stalled" {
+				return c.Detail
+			}
+		}
+
+		return ""
+	}
+
+	m.until(t, "the clone stalled by its source's shard", func() bool {
+		return strings.HasSuffix(stalled(), waits)
+	})
+
+	m.content.freeze(true)
+	m.serve(t)
+	m.until(t, "the clone stalled by its own phase 2", func() bool {
+		why := stalled()
+
+		return why != "" && !strings.HasSuffix(why, waits)
+	})
+
+	m.content.freeze(false)
+	m.cloneDone(t, m.src, m.dst)
+}
+
 // A clone a crash cut short between its phases is rebuilt from its removal
 // record: a write into the source extent answers ErrDelay as the first call
 // after Start, and once open state serves the source's shard the clone's
@@ -369,8 +452,8 @@ func TestACloneIsRebuiltFromItsRemoval(t *testing.T) {
 	}
 	m.run()
 	m.cloneDone(t, m.src, m.dst)
-	// The pending count drops as the loop takes the item, before it releases
-	// the hold; the loop parked again with nothing pending is the item done.
+	// The pending count drops once the run that released the hold has
+	// answered; the queue parked with nothing pending is the item done.
 	m.until(t, "the clone's removal item done", func() bool {
 		return m.e.RemovalsPending() == 0 && m.e.LoopParked(m.one.ID)
 	})

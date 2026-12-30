@@ -65,7 +65,6 @@ type groupCommit struct {
 	ctx    context.Context // the batches' context, cancelled at stop
 	cancel context.CancelFunc
 
-	removals *removalLoop  // the journal's removal work
 	queue    *journalQueue // the journal's work scheduler; nil on a closed one
 	stopOnce sync.Once     // the stop is signalled once, however often Close joins it
 
@@ -287,7 +286,6 @@ func (e *Engine) groupCommitFor(j Journal, open marks) *groupCommit {
 		done:     make(chan struct{}),
 	}
 	g.ctx, g.cancel = context.WithCancel(withRetryingOwner(context.Background()))
-	g.removals = newRemovalLoop(e)
 	// decision: Close sets gcsClosed once the lifecycle calls it waits for
 	// have ended, and so does the test helper that stops group commits, so a
 	// journal's group commit asked for after the stop began is a closed one:
@@ -297,8 +295,6 @@ func (e *Engine) groupCommitFor(j Journal, open marks) *groupCommit {
 		g.closed = true
 		g.cancel()
 		close(g.done)
-		g.removals.closed = true // never started: nothing to join
-		close(g.removals.done)
 		return g
 	}
 
@@ -309,7 +305,6 @@ func (e *Engine) groupCommitFor(j Journal, open marks) *groupCommit {
 	}
 	e.gcs[j] = g
 	go g.run()
-	go g.removals.run()
 	return g
 }
 
@@ -381,7 +376,7 @@ func (g *groupCommit) takeDue(ctx context.Context, s entity.ShareID) ([]entity.F
 // commitAll commits the pending existence of every file of the journal that
 // no removal guards, in as many batches as it takes, and reports false when
 // the bound ended first. A file whose guard is held is left out: with the
-// removal loops stopped nothing releases it, a phase 1 cut short is left for
+// removal lists ended nothing releases it, a phase 1 cut short is left for
 // the next start (RFC 8 §2.5 step 2), and committing the file would commit
 // the writes above the cut operation.
 //
@@ -600,15 +595,15 @@ func (g *groupCommit) park(seen uint64, timer <-chan struct{}) {
 	g.mu.Unlock()
 }
 
-// Idle returns once the share's journal's group commit, removal loop and
-// removal source all wait with nothing due: no batch in flight, no poke or
-// timer fire the group commit has not looked at, and no removal running or
-// past its backoff. It waits on the loops' parks and the source's runs, never
-// on time, and answers ctx's error when ctx ends first; an ended ctx asks
-// whether they are idle now.
+// Idle returns once the share's journal's group commit and removal source both
+// wait with nothing due: no batch in flight, no poke or timer fire the group
+// commit has not looked at, and no removal work running or past its backoff.
+// It waits on the loop's park and the source's runs, never on time, and
+// answers ctx's error when ctx ends first; an ended ctx asks whether they are
+// idle now.
 //
-// decision: the group commit is checked again after the removal loop, since
-// a removal step that ended between the two checks may have noted a file.
+// decision: the group commit is checked again after the removal source, since
+// a removal run that ended between the two checks may have noted a file.
 //
 // decision: exported for tests outside the package, the soak among them. It
 // waits on two owners of the self-fence's write transactions only, not on
@@ -621,17 +616,16 @@ func (e *Engine) Idle(ctx context.Context, s entity.ShareID) error {
 		return err
 	}
 
-	g, l := b.gc, b.gc.removals
+	g := b.gc
 	for {
-		gp, lp := g.idleOrPark(), l.idleOrPark()
+		gp := g.idleOrPark()
 
-		// Read after the loop, whose steps post removals to the queue.
 		next, err := g.queue.idleOrNext(ctx)
 		if err != nil {
 			return err
 		}
 
-		if gp == nil && lp == nil && next == nil {
+		if gp == nil && next == nil {
 			if gp = g.idleOrPark(); gp == nil {
 				return nil
 			}
@@ -643,7 +637,6 @@ func (e *Engine) Idle(ctx context.Context, s entity.ShareID) error {
 
 		select {
 		case <-gp:
-		case <-lp:
 		case <-next:
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1473,10 +1466,10 @@ func (e *Engine) commitMarksAlone(ctx context.Context, mw *entity.MarksWrite) er
 }
 
 // retryingOwner marks a context whose store calls their caller retries
-// itself, the group commit's, the removal loop's and the version limit's
+// itself, the group commit's, the removal source's and the version limit's
 // raise, so the self-fence counts a whole-call failure of one as failing and
 // a file's own failure not (RFC 8 §11.2). The mark carries the owner's state:
-// an owner creates it once, when its loop starts, and calls the store under
+// an owner creates it once, when it starts, and calls the store under
 // it for its whole life, so every attempt it retries is the same owner's.
 type retryingOwner struct{}
 

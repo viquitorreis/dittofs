@@ -340,48 +340,38 @@ func TestCloseCancelsARemovalBatchThatHonoursItsContext(t *testing.T) {
 // ends the rest, each once.
 func TestACloseThatRanOutOfBoundStopsEndingItemsAndALaterOneEndsTheRest(t *testing.T) {
 	u := newUnit(t)
-	h := newLoopHold()
-
-	t.Cleanup(h.openAll)
-
-	if err := u.e.EnqueueHeld(u.share.ID, h.run(u.ev), nil); err != nil {
-		t.Fatal(err)
-	}
-
-	<-h.entered
+	release := u.holdRuns(t, u.share.ID)
 
 	ctx, cancel := context.WithCancel(t.Context())
 
 	defer cancel()
 
+	// The two items are of two files, which Close ends in no order: whichever
+	// ends first ends the bound.
 	var ended [2]atomic.Int32
 
-	if err := u.e.EnqueueHeld(u.share.ID, func(context.Context) {}, func() {
-		ended[0].Add(1)
-		cancel()
-	}); err != nil {
-		t.Fatal(err)
+	for i := range ended {
+		if err := u.e.EnqueueHeld(u.share.ID, func(context.Context) {}, func() {
+			ended[i].Add(1)
+			cancel()
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if err := u.e.EnqueueHeld(u.share.ID, func(context.Context) {}, func() {
-		ended[1].Add(1)
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	waiting := joinOf(u.e, "a removal loop")
+	waiting := joinOf(u.e, "the work queue")
 	closed := closing(u.e, ctx)
 
 	reached(t, waiting, closed)
-	h.openAll()
+	release()
 
 	err := <-closed
-	if !unavailable(err) || !strings.Contains(err.Error(), "removal loop") {
-		t.Errorf("Close = %v, want ErrUnavailable naming the removal loop", err)
+	if !unavailable(err) || !strings.Contains(err.Error(), "the work queue") {
+		t.Errorf("Close = %v, want ErrUnavailable naming the work queue", err)
 	}
 
-	if a, b := ended[0].Load(), ended[1].Load(); a != 1 || b != 0 {
-		t.Errorf("ended %d and %d items after the bound ended, want 1 and 0", a, b)
+	if a, b := ended[0].Load(), ended[1].Load(); a+b != 1 {
+		t.Errorf("ended %d and %d items after the bound ended, want one of the two", a, b)
 	}
 
 	if err := u.e.Close(t.Context()); err != nil {

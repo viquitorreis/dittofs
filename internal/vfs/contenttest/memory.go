@@ -317,7 +317,7 @@ func (m *Memory) commit(ctx context.Context, s entity.ShareID, f entity.FileID, 
 				return err
 			}
 			pending = nil
-			if _, err := c.Resume(ctx, s, f); err != nil {
+			if _, err := c.Resume(ctx, s, f, entity.JournalVersion{}); err != nil {
 				return err
 			}
 			if err := c.PruneRemovals(ctx, s, f, p.Version); err != nil {

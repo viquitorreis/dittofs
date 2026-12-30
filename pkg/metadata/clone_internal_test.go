@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -139,7 +140,10 @@ func TestCloneHolesInPhase2(t *testing.T) {
 	budget := 5*batchItemKeys + 4 // one record of each kind per batch
 	f.s.SetKeyBudget(budget)
 	before := f.get(dst)
-	if err := f.s.kv.Update(ctx, func(tx kv.Txn) error { _, err := f.s.resumeBatch(tx, f.share, dst, new([]entity.Extent)); return err }); err != nil {
+	if err := f.s.kv.Update(ctx, func(tx kv.Txn) error {
+		_, err := f.s.resumeBatch(tx, f.share, dst, entity.VersionOf(50), new([]entity.Extent))
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.get(dst); got.Version != before.Version || got.Charged != before.Charged {
@@ -162,6 +166,52 @@ func TestCloneHolesInPhase2(t *testing.T) {
 	}
 	f.checkUsage()
 	f.checkCounts()
+}
+
+// A clone runs only for the caller that holds its source: Resume refuses it to
+// one that names no clone or another version, once the removals older than it
+// ran, and leaves its cursor and the destination as they were. Named by its own
+// version it finishes.
+func TestResumeRunsACloneOnlyForItsHolder(t *testing.T) {
+	f := newContentFix(t, nil)
+	src, dst := f.file(0), f.file(0)
+	a, b := chunk(1), chunk(2)
+	f.exist(src, write(1, 0, mib))
+	f.commit(src, carry(a), ref(0, mib, a, 1, 1))
+	f.exist(dst, write(2, 0, 4*mib))
+	f.commit(dst, carry(b), ref(0, 4*mib, b, 2, 2))
+	f.remove(dst, dealloc(4, 2*mib, mib))
+	f.clone(f.cloneOp(src, dst, 0, 0, mib, 5))
+
+	resume := func(held entity.JournalVersion) error {
+		_, err := f.s.Content().Resume(context.Background(), f.share, dst, held)
+		return err
+	}
+
+	for _, held := range []entity.JournalVersion{{}, entity.VersionOf(4), entity.VersionOf(6)} {
+		if err := resume(held); !errors.Is(err, entity.ErrCloneNotHeld) {
+			t.Errorf("Resume holding %v = %v, want ErrCloneNotHeld", held, err)
+		}
+
+		rs := f.removals(dst)
+		if len(rs) != 2 || !rs[0].Done || rs[1].Done || rs[1].Kind != entity.RemoveClone {
+			t.Fatalf("removals %+v, want the older punch done and the clone not", rs)
+		}
+
+		if slices.ContainsFunc(f.refs(dst), func(r entity.ChunkRef) bool {
+			return r.Newest == entity.VersionOf(5)
+		}) {
+			t.Errorf("a Resume holding %v copied the clone's refs", held)
+		}
+	}
+
+	if err := resume(entity.VersionOf(5)); err != nil {
+		t.Fatalf("Resume holding the clone = %v", err)
+	}
+
+	if rs := f.removals(dst); !rs[1].Done {
+		t.Errorf("the clone is not done once its holder ran it: %+v", rs)
+	}
 }
 
 // RFC 6 §6.6's destination-held row: until a clone is done, a punch, a
@@ -442,7 +492,12 @@ func TestACloneLogsALostCarryOnceItsBatchCommits(t *testing.T) {
 			}
 			fault.SetFault(sched)
 			var logs bytes.Buffer
-			if _, err := f.s.Content().WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))).Resume(ctx, f.share, dst); err != nil {
+			if _, err := f.s.Content().WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))).Resume(
+				ctx,
+				f.share,
+				dst,
+				entity.VersionOf(5),
+			); err != nil {
 				t.Fatalf("Resume: %v", err)
 			}
 			fault.SetFault(nil)

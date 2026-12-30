@@ -309,7 +309,7 @@ func TestAFailedBindsHandleCloseNeverReleasedIsReportedAtTheBound(t *testing.T) 
 }
 
 // heldLoop is a bubble over fs with its share bound and a removal item held
-// in its batch on the share's journal loop.
+// in its run on the share's journal's queue.
 func heldLoop(t *testing.T, fs *metadatatest.FS) (*bubble, engine.Share, *loopHold) {
 	t.Helper()
 
@@ -331,8 +331,8 @@ func heldLoop(t *testing.T, fs *metadatatest.FS) (*bubble, engine.Share, *loopHo
 }
 
 // A Close whose deadline passed while a removal batch still runs gives up at
-// the loop's join and leaves the handle and the journal open. A later Close
-// joins the loop again: the handle closes only after the loop's goroutine
+// the work queue's join and leaves the handle and the journal open. A later Close
+// joins the queue again: the handle closes only after the run's goroutine
 // ended.
 func TestACloseHeldInARemovalBatchPastTheContextDeadlineLeavesEverythingOpen(t *testing.T) {
 	fs, _ := bubbleFS(t)
@@ -343,7 +343,7 @@ func TestACloseHeldInARemovalBatchPastTheContextDeadlineLeavesEverythingOpen(t *
 		var joins atomic.Int32
 
 		b.e.OnJoining(func(what string) {
-			if what == "a removal loop" && joins.Add(1) == 2 {
+			if what == "the work queue" && joins.Add(1) == 2 {
 				h.openSecond()
 			}
 		})
@@ -359,8 +359,8 @@ func TestACloseHeldInARemovalBatchPastTheContextDeadlineLeavesEverythingOpen(t *
 		defer cancel()
 
 		err := b.e.Close(past)
-		if !unavailable(err) || !strings.Contains(err.Error(), "removal loop") {
-			t.Errorf("Close = %v, want ErrUnavailable naming the removal loop", err)
+		if !unavailable(err) || !strings.Contains(err.Error(), "the work queue") {
+			t.Errorf("Close = %v, want ErrUnavailable naming the work queue", err)
 		}
 
 		if got := b.ev.list(); len(got) != 0 {
@@ -434,7 +434,7 @@ func TestACloseWithNoDeadlineGivesUpAtThirtySecondsOfTheTestClock(t *testing.T) 
 }
 
 // The last group commit leaves out a file whose removal was cut short, and
-// never waits for its guard: nothing releases it once the loop is stopped.
+// never waits for its guard: nothing releases it once the queue is stopped.
 func TestACloseNeverWaitsOnAGuardOfACutShortFile(t *testing.T) {
 	fs, _ := bubbleFS(t)
 	s := bubbleShare(t, fs)

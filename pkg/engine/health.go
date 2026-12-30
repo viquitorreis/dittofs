@@ -296,9 +296,9 @@ type JournalStats struct {
 	TagShares  map[journal.ShareTag]entity.ShareID
 	Conditions []Condition
 	// Work is the journal's work scheduler's figures, keyed by each source's
-	// name as the engine registers it (offload, and removal, which holds no
-	// entry while the journal's removal loop runs the removals, whose backlog
-	// is RemovalsPending and OldestRemoval), and then by shard:
+	// name as the engine registers it (offload, and removal, one entry a file,
+	// whose backlog in removals is RemovalsPending and OldestRemoval), and then
+	// by shard:
 	// engine_queue_entries (Pending, Backoff and Running, by state),
 	// engine_queue_oldest_pending_seconds,
 	// engine_queue_last_done_timestamp_seconds,
@@ -344,7 +344,7 @@ type ShareStats struct {
 	// engine_drain_bytes_per_second, DrainTime engine_drain_seconds and
 	// OldestUnoffloaded engine_unoffloaded_oldest_seconds. DrainTime at a zero
 	// rate is as Stats's. The share's removal figures, read from its journal's
-	// removal loop: RemovalsPending is engine_removals_pending and
+	// removal lists: RemovalsPending is engine_removals_pending and
 	// OldestRemoval engine_removals_oldest_seconds.
 	DirtyBytes          int64
 	DrainBytesPerSecond float64
@@ -465,7 +465,7 @@ type raisedCondition struct {
 // conditionSet is the conditions the engine raises and clears as it runs.
 // Its lock is taken last and held for no call but the log line of a raise or
 // a clear, so the lines come in the order of the changes. A raise under a
-// group commit's or a removal loop's lock waits on nothing else, and Stats,
+// group commit's or the removal lists' lock waits on nothing else, and Stats,
 // which takes only this one, waits on no content call.
 type conditionSet struct {
 	mu  sync.Mutex

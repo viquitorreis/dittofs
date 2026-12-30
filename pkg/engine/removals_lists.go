@@ -14,9 +14,9 @@ import (
 	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
-// errCloneFoundAtBind is a clone not done that a Bind found among its share's
-// removals: only a start rebuilds one, with the hold on its source.
-var errCloneFoundAtBind = errors.New(
+// errCloneNotRebuilt is why a file waits behind a clone not done that this node
+// does not run: only a start rebuilds one, with the hold on its source.
+var errCloneNotRebuilt = errors.New(
 	"engine: an unfinished clone waits for a restart to be rebuilt",
 )
 
@@ -30,19 +30,20 @@ type listedRemoval struct {
 	seen    time.Time // when the engine listed it
 }
 
-// removalList is the removals one file has left, which its one key runs. The
+// removalList is the work one file has left, which its one key runs. The
 // lists' lock guards every field but b and f, which never change.
 type removalList struct {
-	b        *binding
-	f        entity.FileID
-	removals []listedRemoval
+	b *binding
+	f entity.FileID
+	// obligations is what only memory knows of, in the order it runs.
+	obligations []*obligation
+	removals    []listedRemoval
 	// bad is why an entry of the file could not be listed: its runs finish
 	// the file's other removals and fail with it, so the file never reads as
 	// finished.
-	bad     error
-	fails   int           // failed runs in a row
-	since   time.Duration // Elapsed at the first of them
-	stalled bool
+	bad error
+
+	streak // of the removals' runs
 }
 
 // lostRemovals is what a full queue made the engine forget of one share.
@@ -52,15 +53,20 @@ type lostRemovals struct {
 	oldest time.Time
 }
 
-// removalLists is the removals of one journal that wait for their batches or
-// their prune, by the key of their file. The removal source runs them.
+// removalLists is the removal work of one journal, by the key of its file: the
+// removals that wait for their batches or their prune, and the obligations
+// only memory knows of. The removal source runs them.
 //
 // mu is taken after the engine's and the queue's, and before the scheduler's.
-// It is held across a post and across no run, store call or file entry's lock.
+// It is held across a post and across no run, end, store call or file entry's
+// lock.
 type removalLists struct {
 	e     *Engine
 	q     *journalQueue
 	owner *ownerState // the self-fence's retrying owner of every run
+
+	ctx    context.Context // removalCtx answers it
+	cancel context.CancelFunc
 
 	runs  [runResults]atomic.Int64
 	steps atomic.Int64
@@ -74,20 +80,32 @@ type removalLists struct {
 	admitted map[entity.ShardID]bool
 	dropped  map[entity.ShardID]bool
 	lost     map[entity.ShardID]lostRemovals
-	closed   bool
-	next     chan struct{} // closed as the next run begins
+	// refused is each share's files the queue took no post for and that owe
+	// memory something, so their lists are kept.
+	refused map[entity.ShardID]map[workqueue.Key]bool
+	// swept is each share's count of dropped keys at its last sweep.
+	swept  map[entity.ShardID]uint64
+	closed bool
+	next   chan struct{} // closed as the next run begins
 }
 
 func newRemovalLists(e *Engine, q *journalQueue) *removalLists {
+	owner := &ownerState{}
+	ctx, cancel := context.WithCancel(withOwner(context.Background(), owner))
+
 	return &removalLists{
 		e:        e,
 		q:        q,
-		owner:    &ownerState{},
+		owner:    owner,
+		ctx:      ctx,
+		cancel:   cancel,
 		lists:    map[workqueue.Key]*removalList{},
 		indexed:  map[entity.ShardID]bool{},
 		admitted: map[entity.ShardID]bool{},
 		dropped:  map[entity.ShardID]bool{},
 		lost:     map[entity.ShardID]lostRemovals{},
+		refused:  map[entity.ShardID]map[workqueue.Key]bool{},
+		swept:    map[entity.ShardID]uint64{},
 		next:     make(chan struct{}),
 	}
 }
@@ -170,18 +188,42 @@ func (l *removalLists) keep(b *binding, f entity.FileID, removals []listedRemova
 	return list
 }
 
-// post posts list's key. A post refused before the share is a tenant keeps
-// the list, which the add posts. One a full queue refused drops the list: the
-// store holds every removal on it, and the next start lists them again. The
+// post posts list's key and reports whether the queue holds it. A list with an
+// obligation is kept when the queue refuses it, to be posted again; so is one
+// whose share is no tenant yet, which the add posts. Any other refused by a
+// full queue is dropped: the store holds every removal on it, and the next
+// start lists them again. A list whose run would do nothing is not posted. The
 // caller holds mu.
-func (l *removalLists) post(k workqueue.Key, list *removalList) {
-	if l.q.post(removalWork, k) || !l.admitted[list.b.share.Shard] {
-		return
+//
+// decision: a post of a file in backoff waits for its retry, up to
+// offload.retry_max, and does not bring it forward: only the queue spaces the
+// attempts of a failing file. Run it at once if that wait shows.
+func (l *removalLists) post(k workqueue.Key, list *removalList) bool {
+	if !list.postable() {
+		return false
 	}
 
-	delete(l.lists, k)
-	l.unstall(list)
-	l.lose(list)
+	shard := list.b.share.Shard
+
+	if l.q.post(removalWork, k) {
+		delete(l.refused[shard], k)
+
+		return true
+	}
+
+	switch {
+	case len(list.obligations) > 0:
+		if l.refused[shard] == nil {
+			l.refused[shard] = map[workqueue.Key]bool{}
+		}
+
+		l.refused[shard][k] = true
+	case l.admitted[shard]:
+		l.forget(k, list)
+		l.lose(list)
+	}
+
+	return false
 }
 
 // lose counts the removals not done of a list the queue has no room for.
@@ -230,10 +272,12 @@ func (q *journalQueue) index(b *binding) {
 //
 // decision: an entry that cannot be read leaves its file failing at its
 // backoff until it stalls, and the Bind goes on, where a start refuses to
-// serve: a share bound at run time has no clone of this node reading it, and
-// refusing it would keep every other file of it away. A clone not done is
-// treated the same, as its batches must not run without the hold on its
-// source, which only a start rebuilds.
+// serve. The share is one the start was not given, so its journal and its
+// index may hold a clone of this node not done, which only a start rebuilds.
+// Its batches never run meanwhile: the store refuses them to a caller that
+// does not hold the source, so its file waits for a restart, and refusing the
+// share would keep every other file of it away too. Withdraw it once a Bind
+// rebuilds such a clone, or refuses a share that holds work only a start does.
 func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqueue.Item)) error {
 	shard := b.share.Shard
 
@@ -249,10 +293,6 @@ func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqu
 					b.share.ID,
 					err,
 				)
-			}
-
-			if err == nil && u.Removal.Kind == entity.RemoveClone && !u.Removal.Done {
-				err = errCloneFoundAtBind
 			}
 
 			l.found(b, u, err)
@@ -273,8 +313,7 @@ func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqu
 	return nil
 }
 
-// found lists one entry of the index, err why it could not be read. Of a file's
-// errors a clone found not done is the one kept: it alone stops every run.
+// found lists one entry of the index, err why it could not be read.
 func (l *removalLists) found(b *binding, u entity.UnfinishedRemoval, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -283,7 +322,7 @@ func (l *removalLists) found(b *binding, u entity.UnfinishedRemoval, err error) 
 	r.bad = err != nil
 
 	list := l.keep(b, u.File, []listedRemoval{r})
-	if list == nil || err == nil || errors.Is(list.bad, errCloneFoundAtBind) {
+	if list == nil || err == nil {
 		return
 	}
 
@@ -299,24 +338,13 @@ func listedOf(u entity.UnfinishedRemoval) listedRemoval {
 	}
 }
 
-// admit records that shard is a tenant of the removal source. A Rebuild's
-// post answers nothing, so when the source refused one each list is posted
-// again: the ones with an entry change nothing and the others are dropped.
+// admit records that shard is a tenant of the removal source. A Rebuild's post
+// answers nothing: the sweep that follows finds what the source refused.
 func (l *removalLists) admit(shard entity.ShardID) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	l.admitted[shard] = true
-
-	if l.q.sched.Stats(l.q.sources[removalWork].id)[tenantOf(shard)].Dropped == 0 {
-		return
-	}
-
-	for k, list := range l.lists {
-		if shardOf(k.Tenant) == shard {
-			l.post(k, list)
-		}
-	}
 }
 
 // begun tells whoever waits for the next run that one began.
@@ -328,53 +356,138 @@ func (l *removalLists) begun() {
 	l.next = make(chan struct{})
 }
 
-// run is one run of the file of key k: the batches its removals have left,
-// then the prune of their records.
+// run is one run of the file of key k: its obligations, then the batches its
+// removals have left and the prune of their records.
 //
 // A file with nothing listed answers Done, as one whose last run finished
 // what a later post was for. So does a file whose share is unbound, with its
 // list kept: the share's Drop ends it.
 //
-// decision: a file a clone is being copied into answers Retry, counted as no
-// failure: the store's Resume would run the clone's batches too, before the
-// source is held. It runs again at its backoff, up to a minute after the
-// clone ends. Post the file from the clone's end if that wait shows.
+// decision: when one part of a run advances and another fails, the run
+// answers Done and the file runs again at once: the failure is neither counted
+// nor cleared, so a part that only fails still stalls once it runs alone.
+// Count it if a file is found to advance forever beside a failing part.
 func (l *removalLists) run(ctx context.Context, k workqueue.Key) workqueue.Outcome {
 	l.begun()
 
 	l.mu.Lock()
 
 	list := l.lists[k]
-	if list == nil || l.closed || list.b.gate.isShut() {
+	if list == nil || l.closed {
 		l.mu.Unlock()
 
 		return workqueue.Done
 	}
 
-	newest, kind, pending := list.left()
-	bad := list.bad
+	shut := list.b.gate.isShut()
+	todo := slices.Clone(list.obligations)
 	l.mu.Unlock()
 
-	ctx, end := l.e.d.Tracer(withOwner(ctx, l.owner), "engine.removal_batch",
-		slog.String("kind", kind.String()))
+	if shut {
+		todo = slices.DeleteFunc(todo, func(o *obligation) bool {
+			return !o.ofClone()
+		})
+	}
+
+	s := l.runObligations(ctx, list, todo)
+
+	if !shut {
+		s.durable, s.kind, s.why = l.runRemovals(ctx, list)
+		s.advanced = s.advanced || s.durable == itemAdvanced
+		s.retry = s.retry || s.durable == itemRetry || s.durable == itemRetryUncounted
+	}
+
+	return l.settle(k, list, s)
+}
+
+// runRemovals is one run of the removals the store holds of list's file, kind
+// that of the one it worked on, and why what its failure waits on, nil when
+// only its retry.
+//
+// It holds no clone's source, so the store refuses it every clone not done:
+// the one this node runs is its own obligation's, and any other waits for a
+// restart, the file stalled on it once the removals older than it are done.
+//
+// decision: a file a clone is being copied into answers no failure: the
+// store's Resume would run the clone's batches too, before the source is held.
+// It runs again at its backoff, up to a minute after the clone ends, and the
+// clone's own hold, listed meanwhile, waits for that run too: a clone right
+// after a truncate of its destination may answer a second or two late. Post
+// the file from the clone's end instead if that wait shows.
+func (l *removalLists) runRemovals(
+	ctx context.Context,
+	list *removalList,
+) (a answer, kind entity.RemovalKind, why error) {
+	l.mu.Lock()
+	newest, kind, pending := list.left()
+	bad, none, owes := list.bad, len(list.removals) == 0, len(list.obligations) > 0
+	l.mu.Unlock()
+
+	if none && bad == nil {
+		return itemDone, kind, nil
+	}
+
+	ctx, end := l.span(ctx, kind)
 	defer end(nil)
 
 	defer l.steps.Add(1)
 
-	advanced, err := false, bad
-
-	if !errors.Is(bad, errCloneFoundAtBind) {
-		finish, ok := l.e.beginResume(list.f)
-		if !ok {
-			return workqueue.Retry
-		}
-
-		advanced, err = l.resume(ctx, list, newest, pending)
-
-		finish()
+	finish, ok := l.e.beginResume(list.f)
+	if !ok && owes {
+		return itemDone, kind, nil
 	}
 
-	return l.settle(ctx, k, list, newest, kind, advanced, err, bad)
+	if !ok {
+		return itemRetryUncounted, kind, nil
+	}
+
+	advanced, err := l.resume(ctx, list, newest, pending)
+
+	finish()
+
+	clean := err == nil
+	if clean && bad != nil {
+		advanced, err = false, bad
+	}
+
+	if err != nil && runEnded(ctx) {
+		return itemRetryUncounted, kind, nil
+	}
+
+	why = bad
+	if errors.Is(err, entity.ErrCloneNotHeld) {
+		kind, why = entity.RemoveClone, errCloneNotRebuilt
+	}
+
+	res, a := phase2Result(advanced, err)
+	l.runs[res].Add(1)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// An entry that cannot be read fails until it is listed again, whatever
+	// the file's other removals come to.
+	if bad == nil && a != itemRetry {
+		l.clear(list, &list.streak)
+	}
+
+	if clean {
+		list.removals = slices.DeleteFunc(list.removals, func(r listedRemoval) bool {
+			return !r.bad && !newest.Less(r.version)
+		})
+	}
+
+	return a, kind, why
+}
+
+// span begins the span of one part of a run, whose store calls name the lists'
+// owner.
+func (l *removalLists) span(
+	ctx context.Context,
+	kind entity.RemovalKind,
+) (context.Context, func(error)) {
+	return l.e.d.Tracer(withOwner(ctx, l.owner), "engine.removal_batch",
+		slog.String("kind", kind.String()))
 }
 
 // left is the newest version of the list, the kind of the oldest removal not
@@ -414,7 +527,12 @@ func (l *removalLists) resume(
 	share := list.b.share.ID
 
 	if pending {
-		if advanced, err = l.e.d.Content.Resume(ctx, share, list.f); err != nil {
+		if advanced, err = l.e.d.Content.Resume(
+			ctx,
+			share,
+			list.f,
+			entity.JournalVersion{},
+		); err != nil {
 			return advanced, err
 		}
 	}
@@ -422,85 +540,92 @@ func (l *removalLists) resume(
 	return advanced, l.e.d.Content.PruneRemovals(ctx, share, list.f, newest)
 }
 
-// settle records how a run of list ended and answers its key's outcome: Done
-// once every removal up to newest is finished; Done with the key posted again
-// when the run advanced, so the next batch waits no backoff; else Retry,
-// removal_stalled at the fifth failure in a row. A run its share's Drop or
-// the stop cut is no failure. bad is the list's own error, which fails a run
-// that finished the file's other removals.
-func (l *removalLists) settle(
-	ctx context.Context,
-	k workqueue.Key,
-	list *removalList,
-	newest entity.JournalVersion,
-	kind entity.RemovalKind,
-	advanced bool,
-	err, bad error,
-) workqueue.Outcome {
-	clean := err == nil
-	if clean && bad != nil {
-		advanced, err = false, bad
-	}
+// settling is what the parts of one run came to.
+type settling struct {
+	advanced bool // a part came further and has more to do now
+	left     bool // the run's time ended before a part began
+	retry    bool // a part is to be tried again
+	failed   []*obligation
+	// durable is what the removals the store holds answered, zero when they
+	// did not run, kind that of the one they worked on, and why what a failure
+	// of theirs waits on.
+	durable answer
+	kind    entity.RemovalKind
+	why     error
+}
 
-	if err != nil && callerEnded(ctx) {
-		return workqueue.Retry
-	}
-
-	res, a := phase2Result(advanced, err)
-	l.runs[res].Add(1)
-
+// settle answers the outcome of a run of list: Done with the key posted again
+// when a part advanced and has more to do, so it waits no backoff; Retry when a
+// part is to be tried again, removal_stalled at its fifth failure in a row; Done
+// with the key posted again when the run's time left a part out; else Done.
+//
+// A part left out is no progress, so it never hides a failure: it waits for
+// the retry, uncounted.
+//
+// The post here marks the key while it runs, so the file keeps its place in a
+// full queue; the one in after is for a tenant past its room, which loses the
+// mark with the key.
+func (l *removalLists) settle(k workqueue.Key, list *removalList, s settling) workqueue.Outcome {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// An entry that cannot be read fails until it is listed again, whatever
-	// the file's other removals come to.
-	if bad == nil && a != itemRetry {
-		l.unstall(list)
-
-		list.fails = 0
-	}
-
-	if clean {
-		list.removals = slices.DeleteFunc(list.removals, func(r listedRemoval) bool {
-			return !r.bad && !newest.Less(r.version)
-		})
-	}
-
-	switch a {
-	case itemDone:
-		if len(list.removals) == 0 {
-			delete(l.lists, k)
-			l.e.fence.forget(l.owner, list.f)
-		}
+	if len(list.obligations) == 0 && len(list.removals) == 0 && list.bad == nil {
+		l.forget(k, list)
 
 		return workqueue.Done
-	case itemAdvanced:
+	}
+
+	if s.advanced || s.left && !s.retry {
 		l.post(k, list)
 
 		return workqueue.Done
 	}
 
-	if list.fails == 0 {
-		list.since = l.e.d.Clock.Elapsed()
+	for _, o := range s.failed {
+		l.fail(o, &o.streak, list, o.kind, o.why)
 	}
 
-	list.fails++
+	if s.durable == itemRetry {
+		why := ""
+		if s.why != nil {
+			why = s.why.Error()
+		}
 
-	if list.fails >= stallAfter && !list.stalled {
-		l.stall(list, kind)
+		l.fail(list, &list.streak, list, s.kind, why)
 	}
 
-	return workqueue.Retry
+	if s.retry {
+		return workqueue.Retry
+	}
+
+	return workqueue.Done
 }
 
-// stall raises removal_stalled for list, its oldest removal not done of kind.
-// The caller holds mu.
-func (l *removalLists) stall(list *removalList, kind entity.RemovalKind) {
-	list.stalled = true
+// fail counts one more failure of part, an obligation of list or list itself
+// for its removals, and raises removal_stalled at the fifth; each failure
+// after it brings the condition's kind and reason up to date. The caller holds
+// mu.
+func (l *removalLists) fail(
+	part any,
+	s *streak,
+	list *removalList,
+	kind entity.RemovalKind,
+	why string,
+) {
+	if s.fails == 0 {
+		s.since = l.e.d.Clock.Elapsed()
+	}
 
-	why := "retried at its backoff"
-	if list.bad != nil {
-		why = list.bad.Error()
+	s.fails++
+
+	if s.fails < stallAfter {
+		return
+	}
+
+	s.stalled = true
+
+	if why == "" {
+		why = stallCause
 	}
 
 	of := "file " + list.f.String()
@@ -508,7 +633,7 @@ func (l *removalLists) stall(list *removalList, kind entity.RemovalKind) {
 		of += ", kind " + kind.String()
 	}
 
-	l.e.raiseCondition(condKey{conditionRemovalStalled, list}, raising{
+	l.e.raiseCondition(condKey{conditionRemovalStalled, part}, raising{
 		Condition: Condition{
 			Name:    conditionRemovalStalled,
 			Subject: Subject{Scope: ScopeShare, ID: list.b.share.ID.String()},
@@ -516,18 +641,30 @@ func (l *removalLists) stall(list *removalList, kind entity.RemovalKind) {
 			Detail:  of + ": " + why,
 		},
 		level: stallLevel(kind),
-		held:  l.e.d.Clock.Elapsed() - list.since,
+		held:  l.e.d.Clock.Elapsed() - s.since,
 		attrs: []any{"file", list.f, "kind", kind},
 	})
 }
 
-// unstall clears removal_stalled for list. The caller holds mu.
-func (l *removalLists) unstall(list *removalList) {
-	if list.stalled {
-		list.stalled = false
+// clear ends part's failures in a row, and its removal_stalled. The caller
+// holds mu.
+func (l *removalLists) clear(part any, s *streak) {
+	s.fails = 0
 
-		l.e.clearCondition(condKey{conditionRemovalStalled, list})
+	if s.stalled {
+		s.stalled = false
+
+		l.e.clearCondition(condKey{conditionRemovalStalled, part})
 	}
+}
+
+// forget takes list off: its work is finished, or left to the next start. The
+// caller holds mu.
+func (l *removalLists) forget(k workqueue.Key, list *removalList) {
+	delete(l.lists, k)
+	delete(l.refused[list.b.share.Shard], k)
+	l.clear(list, &list.streak)
+	l.e.fence.forget(l.owner, list.f)
 }
 
 // joinRemovals waits until the removal runs in flight for b's share have
@@ -549,59 +686,111 @@ func (q *journalQueue) joinRemovals(ctx context.Context, b *binding) error {
 }
 
 // dropRemovals ends the lists of b's share, whose runs have returned, and
-// takes none of it again.
-func (q *journalQueue) dropRemovals(b *binding) {
+// takes none of it again. It answers the files that owed memory something:
+// their guards are Drop's to free.
+func (q *journalQueue) dropRemovals(b *binding) []entity.FileID {
 	if q == nil {
-		return
+		return nil
 	}
 
 	l, shard := q.removals, b.share.Shard
 
+	var (
+		files []entity.FileID
+		owed  []*obligation
+	)
+
 	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	l.dropped[shard] = true
 
-	delete(l.lost, shard)
-
 	for k, list := range l.lists {
-		if shardOf(k.Tenant) == shard {
-			l.end(k, list)
+		if shardOf(k.Tenant) != shard {
+			continue
 		}
+
+		if len(list.obligations) > 0 {
+			files = append(files, list.f)
+			owed = append(owed, l.disown(list)...)
+		}
+
+		l.forget(k, list)
 	}
+
+	delete(l.lost, shard)
+	delete(l.refused, shard)
+	delete(l.swept, shard)
+	delete(l.admitted, shard)
+	l.mu.Unlock()
+
+	for _, o := range owed {
+		o.finish()
+	}
+
+	return files
 }
 
-// end forgets list, its removals left to the next start. The caller holds mu.
-func (l *removalLists) end(k workqueue.Key, list *removalList) {
-	delete(l.lists, k)
-	l.unstall(list)
-	l.e.fence.forget(l.owner, list.f)
+// disown takes list's obligations off it, for the caller to end each once. The
+// caller holds mu.
+func (l *removalLists) disown(list *removalList) []*obligation {
+	owed := list.obligations
+	list.obligations = nil
+
+	for _, o := range owed {
+		l.clear(o, &o.streak)
+	}
+
+	return owed
 }
 
-// close takes no removal from then on, so a run that has not begun does
-// nothing.
+// close takes no removal work from then on, so a run that has not begun does
+// nothing, and ends the context of what runs outside the source.
 func (l *removalLists) close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	l.closed = true
+	l.cancel()
 }
 
-// endAll ends every list left, once no run is in flight, and releases the
-// self-fence's owner: a stopped owner fails no more.
-func (l *removalLists) endAll() {
+// endAll ends every list left, once no run is in flight, then releases the
+// self-fence's owner: a stopped owner fails no more. It reports false when b
+// ended first, the obligations not ended yet kept for the next stop.
+//
+// decision: the ends run one at a time and b is looked at before each, since a
+// clone's end releases its hold within the conflict bound and not within b's.
+// The last one begun may so end one conflict bound past the stop's. Pass b to
+// the ends if that shows.
+func (l *removalLists) endAll(b *stopBound) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	for k, list := range l.lists {
-		l.end(k, list)
+		for len(list.obligations) > 0 {
+			if b.over() {
+				return false
+			}
+
+			o := list.obligations[0]
+			list.obligations = list.obligations[1:]
+
+			l.clear(o, &o.streak)
+
+			l.mu.Unlock()
+			o.finish()
+			l.mu.Lock()
+		}
+
+		l.forget(k, list)
 	}
 
 	l.e.fence.release(l.owner)
+
+	return true
 }
 
-// removalFiguresOf is the removals not done of each share on the lists, those
-// a full queue made the engine forget included.
+// removalFiguresOf is the removals not done of each share on the lists: its
+// obligations, and those a full queue made the engine forget, included.
 func (q *journalQueue) removalFiguresOf() map[entity.ShareID]removalFigures {
 	if q == nil {
 		return nil
@@ -622,6 +811,11 @@ func (q *journalQueue) removalFiguresOf() map[entity.ShareID]removalFigures {
 				f.pending++
 				f.oldest = max(f.oldest, now.Sub(r.seen))
 			}
+		}
+
+		for _, o := range list.obligations {
+			f.pending++
+			f.oldest = max(f.oldest, now.Sub(o.queued))
 		}
 
 		out[list.b.share.ID] = f

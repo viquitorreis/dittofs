@@ -457,7 +457,12 @@ func TestRFC8A_RemovalDoneNotPrunedIsPrunedAtRestart(t *testing.T) {
 	f.Crash()
 
 	// The last batch committed and the process died before the prune.
-	if _, err := f.FS.Store.Content().Resume(t.Context(), f.Share.ID, id); err != nil {
+	if _, err := f.FS.Store.Content().Resume(
+		t.Context(),
+		f.Share.ID,
+		id,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
 

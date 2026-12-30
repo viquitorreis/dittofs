@@ -59,6 +59,7 @@ type workRig struct {
 	onRebuild func(entity.ShardID)
 	onRun     func()
 	onDropped func()
+	removeErr error // what the store's Remove answers, when set
 }
 
 // workBubble runs f in a bubble over a store of n shares, its engine built and
@@ -95,6 +96,7 @@ func workBubble(t *testing.T, n int, f func(t *testing.T, r *workRig)) {
 				return r.dog.Loop(loop)
 			}
 			d.Logger = slog.New(r.logs)
+			onRemove(r.remove)(d)
 		})
 
 		r.e.OnWorkTenant(r.sending)
@@ -139,6 +141,23 @@ func (r *workRig) set(f func()) {
 	defer r.mu.Unlock()
 
 	f()
+}
+
+// remove passes a removal on to the store, unless the test has it fail.
+func (r *workRig) remove(
+	ctx context.Context,
+	next engine.Existence,
+	share entity.ShareID,
+	file entity.FileID,
+	epoch uint64,
+	op metadata.RemoveOp,
+	pending []metadata.PendingOp,
+) error {
+	if err := hookOf(r, &r.removeErr); err != nil {
+		return err
+	}
+
+	return next.Remove(ctx, share, file, epoch, op, pending, nil)
 }
 
 func (r *workRig) sending(

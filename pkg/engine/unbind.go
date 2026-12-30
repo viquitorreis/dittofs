@@ -15,17 +15,17 @@ import (
 // Unbind refuses everything new for the share and waits for what already
 // entered it (RFC 8 §2.3): its calls, any work registered in its gate, a
 // clone with the share on either side among it, live or rebuilt at start and
-// waiting for its source's shard, and the removal batch the loop is running
-// for it. Content calls then answer ErrStale. It waits within ctx, never
-// holding the lifecycle mutex, and a context that ends returns its own error
-// with the share still refusing: a second Unbind joins what is left. A Close
-// that begins ends its wait for work in the gate, which then answers
-// ErrUnavailable, as a rebuilt clone waiting for its source's shard ends only
-// when Close stops it, after Close has waited for this call. keepHolds is
-// refused with ErrInvalid, as no offload exists to keep a removal's holds. A
-// share with no binding is recorded as removed, as beginLifecycle says, and
-// answers nil, as one already removed does. While Start runs it answers
-// ErrDelay, and after Close began ErrUnavailable.
+// waiting for its source's shard, and the removal run in flight for it. The
+// other removal work left waits for Drop. Content calls then answer ErrStale.
+// It waits within ctx, never holding the lifecycle mutex, and a context that
+// ends returns its own error with the share still refusing: a second Unbind
+// joins what is left. A Close that begins ends its wait for work in the gate,
+// which then answers ErrUnavailable, as a rebuilt clone waiting for its
+// source's shard ends only when Close stops it, after Close has waited for this
+// call. keepHolds is refused with ErrInvalid, as no offload exists to keep a
+// removal's holds. A share with no binding is recorded as removed, as
+// beginLifecycle says, and answers nil, as one already removed does. While
+// Start runs it answers ErrDelay, and after Close began ErrUnavailable.
 func (e *Engine) Unbind(ctx context.Context, id entity.ShareID, keepHolds bool) error {
 	if keepHolds {
 		return fmt.Errorf("engine: unbind share %v: keeping the holds is not built: %w",
@@ -44,10 +44,6 @@ func (e *Engine) Unbind(ctx context.Context, id entity.ShareID, keepHolds bool) 
 	b.gate.shut()
 
 	if err := e.joinWork(ctx, &b.gate); err != nil {
-		return err
-	}
-
-	if err := b.gc.removals.joinRunning(ctx, id); err != nil {
 		return err
 	}
 
@@ -106,9 +102,9 @@ func (e *Engine) beginLifecycle(id entity.ShareID, wants func(*binding) bool) (*
 	return b, nil
 }
 
-// Drop ends the share's journal tag (RFC 8 §2.3): the removal items it still
-// has on the loop, its files in the group commit, its entries in the journal's
-// work scheduler, its handle, then the whole-tag Forget of tag, and the writes
+// Drop ends the share's journal tag (RFC 8 §2.3): its entries in the
+// journal's work scheduler, the removal work left with them, its files in the
+// group commit, its handle, then the whole-tag Forget of tag, and the writes
 // that Forget dropped get their Done once, charging nothing. tag is the
 // share's tag as the store records it, forgotten whether or not this engine
 // ever attached the share: a share the node refused at its start still has
@@ -165,29 +161,23 @@ func (e *Engine) Drop(ctx context.Context, id entity.ShareID, tag journal.ShareT
 	return nil
 }
 
-// endShareWork ends what the share still has in the engine's loops: its
-// removal items, its entries in the journal's work scheduler, whose removal
-// runs it waits for, and its files in the group commit, whose batch in flight
-// it waits for. It records the files on b, so a retry finds them.
+// endShareWork ends what the share still has in the background: its
+// entries in the journal's work scheduler, whose removal runs it waits for,
+// then the removal work left, ended once no run can still use the handle, and
+// its files in the group commit, whose batch in flight it waits for. It records
+// the files on b, so a retry finds them.
 func (e *Engine) endShareWork(ctx context.Context, b *binding) error {
-	l := b.gc.removals
+	q := b.gc.queue
+	q.drop(b)
+
+	if err := q.joinRemovals(ctx, b); err != nil {
+		return err
+	}
 
 	// A retry after a failed step appends the same files again: discard
 	// settles a file once, as its entry is gone after the first, so a repeat
 	// is harmless.
-	b.files = append(b.files, l.dropShare(b.share.ID)...)
-
-	if err := l.joinRunning(ctx, b.share.ID); err != nil {
-		return err
-	}
-
-	b.gc.queue.drop(b)
-
-	if err := b.gc.queue.joinRemovals(ctx, b); err != nil {
-		return err
-	}
-
-	b.gc.queue.dropRemovals(b)
+	b.files = append(b.files, q.dropRemovals(b)...)
 
 	files, err := b.gc.takeDue(ctx, b.share.ID)
 	b.files = append(b.files, files...)

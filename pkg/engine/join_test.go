@@ -284,7 +284,7 @@ func TestACloneRetryJoinsARebuiltClone(t *testing.T) {
 
 // Close with a retry waiting for a rebuilt clone ends the clone and answers
 // the retry ErrUnavailable, returning within its bound (catches a joined
-// retry left waiting by a clone that ends at its loop's end).
+// retry left waiting by a clone that ends at its queue's end).
 func TestCloseAnswersARetryJoinedToTheClone(t *testing.T) {
 	m := newRemovalCrash(t, false)
 	m.begin(t)

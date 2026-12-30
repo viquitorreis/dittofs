@@ -3,6 +3,7 @@ package engine_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -18,10 +19,16 @@ import (
 // returns only when gate closes: a rebuilt clone's wait slow to see the stop.
 type lateServed struct {
 	engine.CloneHold
-	gate <-chan struct{}
+	gate    <-chan struct{}
+	entered chan struct{} // takes a value as Served begins, room for one
 }
 
 func (h lateServed) Served(ctx context.Context, s entity.ShardID) error {
+	select {
+	case h.entered <- struct{}{}:
+	default:
+	}
+
 	err := h.CloneHold.Served(ctx, s)
 	if ctx.Err() != nil {
 		<-h.gate
@@ -62,7 +69,7 @@ func (r *rig) cloneSourceHeld(t *testing.T, src entity.FileID) bool {
 
 // A clone rebuilt from its removal record, waiting for its source's shard
 // when Close begins, is joined by Close: with the wait slow to see the stop,
-// Close reports the clone goroutine still running at the end of the stop
+// Close reports the work queue still running at the end of the stop
 // bound, and a Close once the wait has ended answers nil with the clone
 // ended, so nothing of the clone runs after Close returned.
 func TestCloseJoinsARebuiltCloneWaitingForItsSourcesShard(t *testing.T) {
@@ -74,7 +81,12 @@ func TestCloseJoinsARebuiltCloneWaitingForItsSourcesShard(t *testing.T) {
 	t.Cleanup(open)
 
 	deps := m.deps
-	deps.Holds = lateServed{CloneHold: m.deps.Holds, gate: gate}
+	served := lateServed{
+		CloneHold: m.deps.Holds,
+		gate:      gate,
+		entered:   make(chan struct{}, 1),
+	}
+	deps.Holds = served
 
 	e, err := engine.New(deps)
 	if err != nil {
@@ -91,16 +103,18 @@ func TestCloseJoinsARebuiltCloneWaitingForItsSourcesShard(t *testing.T) {
 	m.hold(t, e)
 	m.begin(t)
 	m.run()
+	within(t, "the clone in the wait of the lists", served.entered)
 
-	waiting := joinOf(m.e, "a clone goroutine")
+	waiting := joinOf(m.e, "the work queue")
 	closed := closing(m.e, context.Background())
 
 	reached(t, waiting, closed)
-	stays(t, closed, &events{}) // Close is still in the clone join
+	stays(t, closed, &events{}) // Close is still in the queue's join
 	m.clock.Advance(engine.StopBoundDefault)
 
-	if err := <-closed; !unavailable(err) || !strings.Contains(err.Error(), "clone goroutine") {
-		t.Fatalf("Close = %v, want ErrUnavailable naming the clone goroutine", err)
+	err = returned(t, "Close past its bound", closed)
+	if !unavailable(err) || !strings.Contains(err.Error(), "the work queue") {
+		t.Fatalf("Close = %v, want ErrUnavailable naming the work queue", err)
 	}
 
 	open()
@@ -151,7 +165,7 @@ func TestACloseBeforeTheLastBatchLeavesTheSourceHeldForTheRestart(t *testing.T) 
 	}
 
 	if err := <-errc; !unavailable(err) {
-		t.Errorf("Clone = %v, want ErrUnavailable: Close ended its loop", err)
+		t.Errorf("Clone = %v, want ErrUnavailable: Close ended its queue", err)
 	}
 
 	// The probe closes the open the clone's Hold took, still held only if
@@ -174,4 +188,45 @@ func TestACloseBeforeTheLastBatchLeavesTheSourceHeldForTheRestart(t *testing.T) 
 	}
 
 	r.until(t, "the hold released once the clone is done", func() bool { return !r.cloneSourceHeld(t, src) })
+}
+
+// A clone the stop cuts while it waits for its destination's removals, before
+// its journal step, answers that the engine is closed. A cancelled context
+// would tell the caller that its own request was cancelled.
+func TestACloneCutBeforeItsJournalStepAnswersClosed(t *testing.T) {
+	entered := make(chan struct{})
+	enter := sync.OnceFunc(func() {
+		close(entered)
+	})
+	joined := make(chan struct{})
+	join := sync.OnceFunc(func() {
+		close(joined)
+	})
+	u := newUnit(t, onResume(func(
+		ctx context.Context, _ heldResume, _ entity.ShareID, _ entity.FileID,
+	) (bool, error) {
+		enter()
+		<-ctx.Done()
+
+		return false, ctx.Err()
+	}))
+	src, dst := u.truncatable(t, "src"), u.truncatable(t, "dst")
+
+	u.cut(t, dst, 4)
+	within(t, "the destination's phase 2 run began", entered)
+	u.e.OnJoining(func(string) {
+		join()
+	})
+
+	answer := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: 16})
+
+	within(t, "the clone began its wait for the destination's removals", joined)
+
+	if err := u.e.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := returned(t, "the clone", answer); !errors.Is(err, vfserr.ErrUnavailable) {
+		t.Errorf("the clone answered %v, want the engine closed", err)
+	}
 }

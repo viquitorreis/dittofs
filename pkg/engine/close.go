@@ -318,14 +318,13 @@ func (e *Engine) stopRetries(b *stopBound) error {
 // stopWork stops the background work that takes journal versions or holds a
 // journal open: each journal's work scheduler, whose loop leaves the watchdog
 // only once its last run has ended, so a run that never returns fails liveness,
-// cancelling its age tick, which joinAgeTicks joins, each journal's removal
-// loop, which refuses new dispatch, cancels the batch in flight and ends the
-// items left, the capacity refusals' share passes, which it cancels and joins
-// so none syncs a share's files after the last group commit, and the goroutines
-// of the clones admitted before Close and of the rebuilt clones still waiting
-// for their source's shard (RFC 8 §2.5 step 2), and the fills of fetched bytes
-// still in flight, which it refuses from then on. A clone whose phase 1 was cut
-// short stays in its file's entry for the next start to rebuild.
+// whose age tick it cancels, for joinAgeTicks to join, and whose removal work
+// left it then ends, the capacity refusals' share passes, which it cancels and
+// joins so none syncs a share's files after the last group commit, the
+// goroutines of the clones admitted before Close (RFC 8 §2.5 step 2), and the
+// fills of fetched bytes still in flight, which it refuses from then on. A
+// clone whose phase 1 was cut short stays in its file's entry for the next
+// start to rebuild.
 func (e *Engine) stopWork(b *stopBound) error {
 	e.gcMu.Lock()
 	gcs := slices.Collect(maps.Values(e.gcs))
@@ -334,12 +333,6 @@ func (e *Engine) stopWork(b *stopBound) error {
 	for _, g := range gcs {
 		if what := g.queue.stop(b); what != "" {
 			return stuck(what)
-		}
-	}
-
-	for _, g := range gcs {
-		if !g.removals.halt(b) {
-			return stuck("a removal loop")
 		}
 	}
 

@@ -132,7 +132,10 @@ func TestAChangeOverADoneClonesExtentRunsTheRetry(t *testing.T) {
 			// A clone over the destination leaves a marker of its own there:
 			// the retry's is counted from the markers the change left.
 			before := len(u.cloneMarkers(dst))
-			if err := u.retried(t, src, dst, vfserr.Extent{Len: mib}); err != nil {
+			// A truncate's run that finds the clone waits a backoff, and the
+			// clone's hold with it.
+			answer := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
+			if err := u.answered(t, "the retry", answer); err != nil {
 				t.Fatalf("the retry after %s = %v, want nil", tc.name, err)
 			}
 			if n := len(u.cloneMarkers(dst)); n != before+1 {

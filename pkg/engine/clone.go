@@ -144,7 +144,7 @@ func (e *Engine) register(ctx context.Context, f entity.FileID, r *reg) error {
 		// the filesystem, holds both files' admission locks until the hook
 		// runs, and a removal under the filesystem holds the file's admission
 		// lock through its own phase 1, so one met here is one the removal
-		// loop retries, keeping its guard for as long as the store refuses it:
+		// runs retry, keeping its guard for as long as the store refuses it:
 		// waiting would hold an open, a close or a lock of either file that
 		// long. A copy's later chunk, whose locks are gone, ends the copy short
 		// the same way. Withdraw it if the filesystem stops holding the locks
@@ -226,9 +226,10 @@ func (fe *fileEntry) drop(r *reg) {
 // it registers the source extent and the destination extent, runs ctx's
 // admitted hook, whose error undoes both registrations, then runs step 1
 // on the call (prepare), whose refusal undoes both registrations and changes
-// nothing, then from the journal step on its own goroutine (runClone) and the
-// removal loop (clonePhase2), where it fails only if the loop ends first,
-// answering ErrUnavailable, until its phase 2 is done. The call, and every
+// nothing, then from the journal step on its own goroutine (runClone) and in
+// the destination's removal runs (clonePhase2), where it fails only if the
+// engine closes or the share is dropped first, answering ErrUnavailable, until
+// its phase 2 is done. The call, and every
 // one that joins the clone, waits for it within its own context, whose end, a
 // deadline or a cancel, answers DelayClone and leaves the clone running, as
 // the clone may already have changed the destination and only a call that
@@ -641,8 +642,8 @@ func (e *Engine) prepare(ctx context.Context, c *cloneRun, x vfserr.Extent) erro
 //
 // The reservation is answered by the refusal table. With client set, a clone
 // of a caller waits for a version raise, and counts and logs each refusal;
-// the removal loop's size, with client unset, takes the table's answer only,
-// with no wait, count or warning, and the loop retries it.
+// a removal run's size, with client unset, takes the table's answer only,
+// with no wait, count or warning, and a later run retries it.
 //
 // ponytail: a clone reads its source's held bytes twice, here to size them
 // and in its copies. Give the handle RFC 1 §3.7's Extents to size without
@@ -690,9 +691,9 @@ func (e *Engine) size(
 		if client {
 			res, err = answeringRefusals(ctx, e, c.db, true, reserve)
 		} else {
-			// The removal loop's reservation answers no caller, so it is
+			// A removal run's reservation answers no caller, so it is
 			// answered by the table without waiting, counting or warning;
-			// the loop retries it as before.
+			// a later run retries it as before.
 			res, err = reserve()
 			if answer, ok := tableAnswer(err); ok {
 				err = answer
@@ -755,14 +756,14 @@ func (e *Engine) narrow(ctx context.Context, c *cloneRun, off, n int64, held []j
 }
 
 // runClone is the clone from its journal step on, on its own goroutine under
-// the destination journal's loop context: a run of the destination's removals
+// the removal work's context: a run of the destination's removals
 // in flight waited out, the destination's guard, a batch in flight on it
 // waited out, CloneTarget with the clone's operation in the entry, then what
 // attempt runs. A failure before CloneTarget changes nothing and fails the
 // clone; from CloneTarget on it never fails: what attempt cannot finish, the
-// loop retries, the guard held.
+// destination's removal runs retry, the guard held.
 func (e *Engine) runClone(c *cloneRun) {
-	ctx := c.db.gc.removals.ctx
+	ctx := c.db.gc.queue.removalCtx()
 
 	var r *removal
 
@@ -773,9 +774,9 @@ func (e *Engine) runClone(c *cloneRun) {
 
 	if err == nil {
 		dx := journal.Extent{Off: c.spec.DstOff, Len: c.spec.Len}
-		// The removal loop's step answers no caller, so a capacity refusal is
+		// This step answers no caller, so a capacity refusal is
 		// answered by the table at once, with no repack, wait, count or warning,
-		// as size does for the loop's reservation. stage returns the refusal
+		// as size does for a run's reservation. stage returns the refusal
 		// raw, its entry lock released.
 		_, err = e.stage(ctx, r, func(*fileEntry) (journal.Version, error) {
 			return c.db.h.CloneTarget(journal.WithSuspended(ctx, journal.TimeMask(c.suspend)), fileID(c.dst), c.spec)
@@ -790,7 +791,7 @@ func (e *Engine) runClone(c *cloneRun) {
 	}
 	if err != nil { // before the journal step: nothing changed
 		if errors.Is(err, context.Canceled) {
-			err = errLoopEnded
+			err = errClosed
 		}
 		e.endClone(c, err)
 		return
@@ -804,12 +805,12 @@ func (e *Engine) runClone(c *cloneRun) {
 // attempt runs what the clone has left past its journal step: its copies in
 // synced batches, until over cuts them, then its phase 1, bounded by the
 // conflict bound. It answers itemDone once its phase 1 committed, its phase
-// 2 posted to the loop, or once the clone ended; another answer for the loop
-// to run it again (copyAll), itemRetry when phase 1 failed.
+// 2 listed, or once the clone ended; another answer for a later run of the
+// file to take it up (copyAll), itemRetry when phase 1 failed.
 //
 // decision: once the journal step dropped the destination extent no undo
-// exists, so a copy, a sync or a phase 1 that fails is retried by the loop
-// at its backoff, the guard held and both files registered, and five
+// exists, so a copy, a sync or a phase 1 that fails is retried by the
+// file's runs at their backoff, the guard held and both files registered, and five
 // failures in a row raise removal_stalled. A copy refused because a loss
 // split a run past what was reserved is retried after sizing and reserving
 // again. Sizing again narrows again, so a source the store answers stale
@@ -853,7 +854,7 @@ func (e *Engine) attempt(
 	err := e.tryClonePhase1(pctx, c, r)
 	switch {
 	case err == nil:
-		c.db.gc.removals.enqueue(e.clonePhase2(c, r))
+		c.db.gc.queue.addObligation(e.clonePhase2(c, r))
 		return itemDone
 	case errors.Is(err, entity.ErrStale):
 		// The store answers stale for either file gone; only the
@@ -1173,9 +1174,9 @@ func (e *Engine) holdAll(ctx context.Context, r *removal) error {
 }
 
 // retryClone hands the rest of the clone, which its goroutine could not
-// finish, to the destination journal's loop, which runs attempt again at its
+// finish, to the destination's removal runs, which run attempt again at their
 // backoff, the guard held, so no group commit raises applied above the
-// clone. A destination found gone ends it; the loop's end leaves it to the
+// clone. A destination found gone ends it; Close leaves it to the
 // next start.
 //
 // decision: the store's phase 1 refuses an overlap, a source past its end
@@ -1189,15 +1190,23 @@ func (e *Engine) holdAll(ctx context.Context, r *removal) error {
 // pins the destination's guard, which a group commit's capture skips.
 // Withdraw it once phase 1 runs no check admission does not run first.
 func (e *Engine) retryClone(c *cloneRun, r *removal) {
-	c.db.gc.removals.enqueue(e.cloneItem(c, r))
+	c.db.gc.queue.addObligation(e.cloneItem(c, r))
 }
 
-// cloneItem is the loop item running what clone c has left past its
-// journal step, r its removal of the destination extent.
-func (e *Engine) cloneItem(c *cloneRun, r *removal) *loopItem {
-	return &loopItem{b: c.db, f: c.dst, kind: entity.RemoveClone,
-		run: func(ctx context.Context) answer { return e.attempt(ctx, c, r, e.runTime()) },
-		end: func() { e.endClone(c, errLoopEnded) },
+// cloneItem is the obligation running what clone c has left past its journal
+// step, r its removal of the destination extent.
+func (e *Engine) cloneItem(c *cloneRun, r *removal) *obligation {
+	return &obligation{
+		b:       c.db,
+		f:       c.dst,
+		kind:    entity.RemoveClone,
+		version: entity.JournalVersion(r.v.Bytes()),
+		run: func(ctx context.Context) answer {
+			return e.attempt(ctx, c, r, e.runTime())
+		},
+		end: func() {
+			e.endClone(c, errClosed)
+		},
 	}
 }
 
@@ -1208,7 +1217,7 @@ func (e *Engine) cloneItem(c *cloneRun, r *removal) *loopItem {
 // would then be skipped as applied. Both registrations go, and the call
 // answers why.
 //
-// A loop's end, as Close's stop of the work queue, ends the clone with
+// Close's end of the removal lists ends the clone with
 // endClone alone: the destination is left as it is, its operations, the
 // clone's and its copies included, staying in the entry and its guard held,
 // so no group commit after it commits any, and the journal's marker leaves

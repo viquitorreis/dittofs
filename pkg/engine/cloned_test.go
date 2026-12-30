@@ -454,7 +454,12 @@ func TestAnUncarvedSourceRunReadsLostInTheDestination(t *testing.T) {
 	u.lose(src, mib, mib)
 	dst := u.create(t, "dst")
 	u.clone(t, src, dst, vfserr.Extent{Len: 3 * mib})
-	if _, err := u.fs.Store.Content().Resume(t.Context(), u.share.ID, dst); err != nil {
+	if _, err := u.fs.Store.Content().Resume(
+		t.Context(),
+		u.share.ID,
+		dst,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 	if got := u.read(t, dst, 0, mib); !bytes.Equal(got, fill(mib, 's')) {
@@ -598,6 +603,74 @@ func TestARefusedClonePinsItsGuardAndNothingElse(t *testing.T) {
 	}
 }
 
+// A clone whose phase 1 the store delays for another clone not done into its
+// destination is that file's failure alone: past twice the self-fence's bound
+// with no commit beside it, the node does not fence and another file's write is
+// acknowledged. The clone finishes once the other is done.
+func TestACloneBehindAnotherCloneDoesNotFenceTheNode(t *testing.T) {
+	left := entity.VersionOf(1)
+
+	var refused atomic.Int64
+
+	u := clonedUnit(t, onClone(func(
+		ctx context.Context,
+		next engine.Existence,
+		op metadata.CloneOp,
+		pending []metadata.PendingOp,
+	) error {
+		if refused.Load() == 0 {
+			first := op
+			first.Version, first.Copied = left, left
+
+			if err := next.Clone(ctx, first, nil); err != nil {
+				t.Errorf("the other clone's phase 1: %v", err)
+			}
+		}
+
+		err := next.Clone(ctx, op, pending)
+		if errors.Is(err, entity.ErrDelay) {
+			refused.Add(1)
+		}
+
+		return err
+	}))
+	src := u.committedFile(t, "src", fill(mib, 's'))
+	dst, other := u.create(t, "dst"), u.create(t, "other")
+	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
+	u.until(t, "removal_stalled for the destination", func() bool {
+		return u.e.RemovalStalled(dst)
+	})
+
+	for range 61 {
+		if err := u.e.Idle(t.Context(), u.share.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		u.clock.Advance(time.Second)
+	}
+
+	if _, err := u.e.Write(t.Context(), u.share.ID, other, 0, []byte("x"),
+		engine.WriteOpts{Done: func() {}}); err != nil {
+		t.Errorf("a write to another file = %v, want it acknowledged", err)
+	}
+
+	if n := u.e.Stats().SelfFences; n != 0 {
+		t.Errorf("the node fenced %d times, want 0", n)
+	}
+
+	if n := refused.Load(); n < 5 {
+		t.Fatalf("the store delayed the clone %d times, want 5 at least", n)
+	}
+
+	if _, err := u.fs.Store.Content().Resume(t.Context(), u.share.ID, dst, left); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := u.answered(t, "the clone's answer", errc); err != nil {
+		t.Errorf("the clone once the other is done: %v", err)
+	}
+}
+
 // gatedCommit is the store's existence view holding its commits while on.
 // The held commit reads, once it returns, whether the clone's phase 1 was in
 // the store by then.
@@ -694,14 +767,14 @@ func TestAClonesPhase1SyncsWhatItCommits(t *testing.T) {
 }
 
 // retriedClone starts a clone of the first MiB of src onto dst whose phase 1
-// the store refuses until x.left runs out, and returns once the loop retried
+// the store refuses until x.left runs out, and returns once a run retried
 // it, with the clone's version and the channel of its answer. dst's first
 // pending operation is a write below the clone, which makes it due.
 func (u *unit) retriedClone(t *testing.T, x *refusingClone, src, dst entity.FileID) (journal.Version, <-chan error) {
 	t.Helper()
 	x.left.Store(1 << 30)
 	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
-	u.until(t, "the loop retrying the clone's phase 1", func() bool { return x.calls.Load() >= 2 })
+	u.until(t, "a run retrying the clone's phase 1", func() bool { return x.calls.Load() >= 2 })
 	p := u.e.Pending(dst)
 	if len(p) < 2 || p[1].Off != 0 || p[1].Len != mib {
 		t.Fatalf("the destination's pending operations %+v, want the write below and the clone's", p)
@@ -714,7 +787,7 @@ func (u *unit) retriedClone(t *testing.T, x *refusingClone, src, dst entity.File
 // extent, staged above the clone, is not committed, no Settle reaches the
 // clone's version, the entry keeps the clone's operation and its copies for
 // the next start's rebuild, and the call answers unavailable. Dropping the
-// clone's operation at the loop's end lets the last group commit commit the
+// clone's operation at its end lets the last group commit commit the
 // write above it, and settle past it.
 func TestALoopEndingLeavesARetriedCloneForRecovery(t *testing.T) {
 	x := &refusingClone{}
@@ -725,9 +798,9 @@ func TestALoopEndingLeavesARetriedCloneForRecovery(t *testing.T) {
 	cv, errc := u.retriedClone(t, x, src, dst)
 	u.write(t, dst, 6*mib, fill(10, 'z'))
 	before := len(u.e.Pending(dst))
-	u.e.StopRemovalLoops()
+	u.e.StopRemovalWork()
 	if err := <-errc; !errors.Is(err, vfserr.ErrUnavailable) {
-		t.Errorf("a clone its loop's end cut short: %v, want ErrUnavailable", err)
+		t.Errorf("a clone the queue's end cut short: %v, want ErrUnavailable", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	_ = u.e.CommitAll(ctx, u.rec) // the last group commit
@@ -739,7 +812,11 @@ func TestALoopEndingLeavesARetriedCloneForRecovery(t *testing.T) {
 		t.Errorf("settled at %v, at or above the cut-short clone's %v", got, cv)
 	}
 	if p := u.e.Pending(dst); len(p) != before || p[1].Version != cv {
-		t.Errorf("after the loop ended the entry holds %+v, want its %d operations, the clone's among them", p, before)
+		t.Errorf(
+			"after the lists ended the entry holds %+v, want its %d, the clone's among them",
+			p,
+			before,
+		)
 	}
 }
 
@@ -838,7 +915,9 @@ func TestARemovalOfAClonesDestinationAnswersAtOnce(t *testing.T) {
 		t.Errorf("a truncate of the clone's destination: %v, want DelayClone", err)
 	}
 	release()
-	if err := <-answer; err != nil {
+	// The release waiting behind the clone has the file at its backoff, which
+	// the clone's phase 2 waits out too.
+	if err := u.answered(t, "the clone", answer); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -883,7 +962,7 @@ func TestAnAllocationBeforeAFarCloneIsAHole(t *testing.T) {
 }
 
 // A loss that splits a source run after the clone sized its copies takes one
-// more copy write than it reserved: the copy is refused, retried by the loop
+// more copy write than it reserved: the copy is refused, retried by the queue
 // with a reservation sized again, and the clone completes, the source read
 // around the loss.
 func TestACopyPastItsReservationIsRetried(t *testing.T) {
@@ -924,7 +1003,7 @@ func TestAConflictedClonePhase1IsRetriedQuietly(t *testing.T) {
 	}
 }
 
-// A share dropped while its loop is running its clone's phase 1 ends the
+// A share dropped while its queue is running its clone's phase 1 ends the
 // clone once that run returns, unavailable, and leaves the destination off
 // the group commit's due set.
 func TestADroppedShareEndsItsCloneAndNotesNothing(t *testing.T) {
@@ -935,7 +1014,7 @@ func TestADroppedShareEndsItsCloneAndNotesNothing(t *testing.T) {
 	dst := u.create(t, "dst")
 	u.write(t, dst, 4*mib, fill(10, 'w'))
 	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
-	u.until(t, "the loop running the clone's phase 1", func() bool {
+	u.until(t, "a run doing the clone's phase 1", func() bool {
 		select {
 		case <-x.entered:
 			return true
@@ -943,10 +1022,21 @@ func TestADroppedShareEndsItsCloneAndNotesNothing(t *testing.T) {
 			return false
 		}
 	})
-	if err := u.e.DropShare(t.Context(), u.rec, u.share.ID); err != nil {
+
+	joining := joinOf(u.e, "a removal batch")
+	dropped := make(chan error, 1)
+
+	go func() {
+		dropped <- u.e.DropShare(context.Background(), u.rec, u.share.ID)
+	}()
+
+	reached(t, joining, dropped) // the drop waits for the run in flight
+	close(x.hold)
+
+	if err := returned(t, "the drop", dropped); err != nil {
 		t.Fatal(err)
 	}
-	close(x.hold)
+
 	if err := u.answered(t, "the dropped clone's answer", errc); !errors.Is(err, vfserr.ErrUnavailable) {
 		t.Errorf("a clone of a dropped share: %v, want ErrUnavailable", err)
 	}
@@ -1024,7 +1114,7 @@ func TestAStaleSourceAtPhase1IsRetried(t *testing.T) {
 // taking it and retrying phase 1 with the destination's guard held.
 func TestACloneIntoADestinationStillCloningIsDelayedBeforeItsJournalStep(t *testing.T) {
 	// Its Resume runs no batch and answers done: the store keeps the clone not done.
-	u := clonedUnit(t, onResume(func(context.Context, engine.Content, entity.ShareID, entity.FileID) (bool, error) { return false, nil }))
+	u := clonedUnit(t, onResume(func(context.Context, heldResume, entity.ShareID, entity.FileID) (bool, error) { return false, nil }))
 	src := u.committedFile(t, "src", fill(2*mib, 's'))
 	dst := u.create(t, "dst")
 	u.clone(t, src, dst, vfserr.Extent{Len: mib}) // its Resume runs no batch: the store keeps it not done

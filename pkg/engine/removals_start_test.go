@@ -39,7 +39,7 @@ const releaseKeys = 5
 const cutCursor = 12288
 
 // batchLog counts the removal batch spans that ended, so a test can wait on
-// the loop having run an item.
+// the queue having run an item.
 type batchLog struct {
 	ended chan struct{} // one value per batch span that ended
 }
@@ -77,7 +77,7 @@ func (g *batchLog) waitBatches(t *testing.T, n int) {
 		select {
 		case <-g.ended:
 		case <-t.Context().Done():
-			t.Fatal("the loop ran fewer items than the test waited for")
+			t.Fatal("the queue ran fewer items than the test waited for")
 		}
 	}
 }
@@ -146,6 +146,7 @@ func (c *startContent) Resume(
 	ctx context.Context,
 	share entity.ShareID,
 	file entity.FileID,
+	held entity.JournalVersion,
 ) (bool, error) {
 	c.mu.Lock()
 	frozen := c.frozen
@@ -166,7 +167,7 @@ func (c *startContent) Resume(
 		return true, errStepped
 	}
 
-	return c.Content.Resume(ctx, share, file)
+	return c.Content.Resume(ctx, share, file, held)
 }
 
 func (c *startContent) PruneRemovals(
@@ -303,14 +304,14 @@ func (r *rig) wantNoRuns(t *testing.T, what string) {
 	}
 }
 
-// wantPosted checks that Start posted exactly n items to the removal loop,
-// which has not been let run yet: the loop holds them all, so a missing post
+// wantPosted checks that Start posted exactly n items to the removal queue,
+// which has not been let run yet: the queue holds them all, so a missing post
 // fails here and not as a wait that never ends.
 func (r *rig) wantPosted(t *testing.T, n int) {
 	t.Helper()
 
 	if got := r.e.RemovalsPending(); got != n {
-		t.Fatalf("Start posted %d items to the removal loop, want %d", got, n)
+		t.Fatalf("Start posted %d items to the removal queue, want %d", got, n)
 	}
 }
 
@@ -474,7 +475,7 @@ func (r *rig) listed(t *testing.T) []metadata.UnfinishedRemoval {
 }
 
 // A truncate the crash cut off is applied by step 3, which writes its removal
-// record, and step 4 lists the record the replay just wrote: the loop runs its
+// record, and step 4 lists the record the replay just wrote: the queue runs its
 // phase 2 once and prunes it at its own version. A listing before the replay
 // would miss it until the next start.
 func TestStartAppliesTheReplayThenResumesTheRemovalItCreated(t *testing.T) {
@@ -493,9 +494,9 @@ func TestStartAppliesTheReplayThenResumesTheRemovalItCreated(t *testing.T) {
 
 	r.wantRemovals(t, got, []metadata.UnfinishedRemoval{{File: f, Version: jver(v2)}})
 
-	// The loop is held: no posted item can have run at all, so no run is
-	// counted yet; the metric moves only with the loop.
-	r.wantNoRuns(t, "runs before the loop was let run")
+	// The queue is held: no posted item can have run at all, so no run is
+	// counted yet; the metric moves only with the queue.
+	r.wantNoRuns(t, "runs before the queue was let run")
 
 	r.wantPosted(t, 1)
 	r.run()
@@ -537,7 +538,7 @@ func TestStartPostsTenThousandRemovalsAndRunsNoBatchBeforeItReturns(t *testing.T
 		t.Fatalf("Start: %v", err)
 	}
 
-	// The loop is held until the test lets it run, so no posted item ran
+	// The queue is held until the test lets it run, so no posted item ran
 	// before Start returned.
 	r.wantNoRuns(t, "runs by the time Start returned")
 
@@ -619,7 +620,7 @@ func TestADoneCloneIsPrunedAndNotHanded(t *testing.T) {
 
 	// The clone's phase 2 ran to its end and the process died before the
 	// prune.
-	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f); err != nil {
+	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f, v); err != nil {
 		t.Fatal(err)
 	}
 
@@ -703,7 +704,7 @@ func (r *rig) cursorsOf(t *testing.T) []int64 {
 }
 
 // A removal crashed between two batches resumes from its cursor at the next
-// start, the extent reads as removed before the loop runs and after, and the
+// start, the extent reads as removed before the queue runs and after, and the
 // record is pruned. The store makes a batch of one hole, so the three holes
 // of the file take three batches, and the second one fails.
 func TestARemovalCrashedBetweenBatchesResumesAndReadsRemovedThroughout(t *testing.T) {
@@ -732,7 +733,7 @@ func TestARemovalCrashedBetweenBatchesResumesAndReadsRemovedThroughout(t *testin
 			t.Fatal(err)
 		}
 
-		if _, err := c.Resume(t.Context(), r.one.ID, f); err != nil {
+		if _, err := c.Resume(t.Context(), r.one.ID, f, entity.JournalVersion{}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -788,7 +789,7 @@ func TestARemovalCrashedBetweenBatchesResumesAndReadsRemovedThroughout(t *testin
 	}
 
 	if got := r.cursorsOf(t); len(got) != 0 {
-		t.Errorf("unfinished removals %v after the loop, want none", got)
+		t.Errorf("unfinished removals %v after the queue, want none", got)
 	}
 }
 
@@ -829,7 +830,12 @@ func TestARemovalDoneButNotPrunedIsPrunedAtRestart(t *testing.T) {
 	r.begin(t)
 
 	// The last batch committed and the process died before the prune.
-	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f); err != nil {
+	if _, err := r.fs.Store.Content().Resume(
+		t.Context(),
+		r.one.ID,
+		f,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 
@@ -941,7 +947,12 @@ func TestOneFileWithManyRemovalsIsOneItemPrunedAtTheNewest(t *testing.T) {
 	// The first removal's phase 2 ran to its end; the two after it did not.
 	r.truncateAt(t, r.one.ID, f, entity.VersionOf(2))
 
-	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f); err != nil {
+	if _, err := r.fs.Store.Content().Resume(
+		t.Context(),
+		r.one.ID,
+		f,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1058,7 +1069,7 @@ func (r *rig) retryUntilBatch(t *testing.T) {
 }
 
 // A prune that fails does not fail Start, which has already answered; the
-// removal stays pending, the run counts as an error, and the loop runs the
+// removal stays pending, the run counts as an error, and the queue runs the
 // item again after its backoff and prunes it, at the removal's own version.
 func TestAPruneThatFailsAtStartLeavesTheRemovalAndIsRetried(t *testing.T) {
 	r := newRig(t)
@@ -1078,7 +1089,12 @@ func TestAPruneThatFailsAtStartLeavesTheRemovalAndIsRetried(t *testing.T) {
 
 	r.begin(t)
 
-	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f); err != nil {
+	if _, err := r.fs.Store.Content().Resume(
+		t.Context(),
+		r.one.ID,
+		f,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1269,7 +1285,12 @@ func TestAPruneConflictIsCountedAsAConflict(t *testing.T) {
 
 	// The removal's phase 2 ran to its end and the process died before the
 	// prune.
-	if _, err := r.fs.Store.Content().Resume(t.Context(), r.one.ID, f); err != nil {
+	if _, err := r.fs.Store.Content().Resume(
+		t.Context(),
+		r.one.ID,
+		f,
+		entity.JournalVersion{},
+	); err != nil {
 		t.Fatal(err)
 	}
 
