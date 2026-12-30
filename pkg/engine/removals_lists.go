@@ -468,11 +468,12 @@ func (l *removalLists) run(ctx context.Context, k workqueue.Key) workqueue.Outco
 // restart, the file stalled on it once the removals older than it are done.
 //
 // decision: a file a clone is being copied into answers no failure: the
-// store's Resume would run the clone's batches too, before the source is held.
-// It runs again at its backoff, at most removalRetryMax after the clone ends
-// by default, and the clone's own hold, listed meanwhile, waits for that run
-// too: a clone right after a truncate of its destination may answer a second
-// or two late. Post the file from the clone's end instead if that wait shows.
+// store's Resume would refuse the clone, which this run does not hold, and
+// count a failure. It runs again at its backoff, at most removalRetryMax after
+// the clone ends by default, and the clone's own hold, listed meanwhile, waits
+// for that run too: a clone right after a truncate of its destination may
+// answer a second or two late. Post the file from the clone's end instead if
+// that wait shows.
 func (l *removalLists) runRemovals(
 	ctx context.Context,
 	list *removalList,
@@ -967,9 +968,9 @@ func (e *Engine) beginResume(f entity.FileID) (finish func(), ok bool) {
 }
 
 // awaitResume waits until the run of f's removals that began before the
-// caller registered its clone on f has ended: it would run the clone's
-// batches with the source not held yet. None begins while the clone is
-// registered.
+// caller registered its clone on f has ended: it does not hold the clone's
+// source, so the store would refuse it the clone and it would count a failure.
+// None begins while the clone is registered.
 func (e *Engine) awaitResume(ctx context.Context, f entity.FileID) error {
 	fe := e.files.lockOf(f)
 	if fe == nil {

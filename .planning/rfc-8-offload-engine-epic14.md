@@ -253,8 +253,8 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
   attempt under the engine's conflict bound, then the durable part (a bounded `Resume`, the prune of
   the newest done removal). The durable part is skipped while the file's list holds a clone
   obligation not finished (its hold, its wait for `Holds.Served` or its batches): the store's
-  `Resume` takes the file's oldest removal not done, a clone's included, so it would run the clone's
-  batches without its hold and before `Served` (R33); the clone's own batches run the file's
+  `Resume` takes the file's oldest removal not done, a clone's included, and refuses a clone
+  whose source the caller does not hold; the clone's own batches run the file's
   removals in version order, as the first part's start step 4 gives such a file no item. It answers
   one `Result` for the key: a durable part that advanced is `Done` whatever its error, after the redo
   mark below, uncounted, as the first part's `phase2Result` answers a run its bound cut after a batch
@@ -585,9 +585,10 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
   state to `offloadDue`, and sends each offload tenant whose binding is put-healthy (D8)
   `BackoffMax` = `OffloadRetryMaxPressure`, restoring
   `OffloadRetryMax` when it turns off; each tick while on re-sends it, so a shard turning put-unhealthy
-  keeps `offload.retry_max`. Removal tenants keep `offload.retry_max`, capped at a third of the self-fence's 30 s unless `offload.retry_min` is longer. `QueueEvents` counts `pressure`
-  changes. A `decision:` at `pressure` says it lands before its posters, epic 18's `admit` and refusal
-  path, since the offload plan places the state here and epic 18 calls it. Consumed by epic 18, and by
+  keeps `offload.retry_max`. Removal tenants keep `offload.retry_max`, capped at a third of the
+  self-fence's 30 s unless `offload.retry_min` is longer. `QueueEvents` counts `pressure` changes.
+  A `decision:` at `pressure` says it lands before its posters, epic 18's `admit` and refusal path,
+  since the offload plan places the state here and epic 18 calls it. Consumed by epic 18, and by
   epic 16, which reads the flow's health in place of D8.
 - **Acceptance criteria:**
   - A thousand `pressure(true)` in a row make one change and one immediate tick.

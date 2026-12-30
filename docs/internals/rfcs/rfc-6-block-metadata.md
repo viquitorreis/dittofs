@@ -2760,7 +2760,8 @@ type Content interface {
     // ref it replaces, per block and per file, derived at open (§5.2).
     Budget() Budget
     // Resume runs phase 2 of every removal, clone or restore not done, within K keys per
-    // transaction (§6.2); a clone's from the spec its Removal record carries (§6.6).
+    // transaction (§6.2); a clone's from the spec its Removal record carries (§6.6), and only
+    // for the caller that holds its source: any other clone not done is refused.
     Resume(ctx context.Context, file FileID, epoch uint64) error
     PruneRemovals(ctx context.Context, file FileID, atOrBelow JournalVersion) error      // §6.2
     Covering(ctx context.Context, file FileID, off, n int64) iter.Seq2[Span, error] // §8.1
