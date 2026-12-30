@@ -197,6 +197,8 @@ func TestARefusedReservationChangesNothing(t *testing.T) {
 	if got := u.read(t, dst, 0, 2*mib); !bytes.Equal(got, fill(2*mib, 'd')) {
 		t.Error("the destination lost its prior content to a refused clone")
 	}
+
+	u.wantSlots(t, "the clone was refused", 0)
 }
 
 // A source extent past the source's end is refused ErrInvalid before the
@@ -938,6 +940,8 @@ func TestASecondCloneIntoADestinationIsRefused(t *testing.T) {
 	if _, d := u.e.Registrations(dst); d != 1 {
 		t.Errorf("%d destination registrations on the file, want the first clone's alone", d)
 	}
+
+	u.wantSlots(t, "the second clone was refused", 1)
 	release()
 	if err := <-answer; err != nil {
 		t.Fatal(err)

@@ -85,6 +85,8 @@ func TestARemovalAReadOnlyJournalUndidFails(t *testing.T) {
 			if u.e.GuardHeld(f) {
 				t.Error("the guard is still held")
 			}
+
+			u.wantSlots(t, "the journal undid the removal", 0)
 		})
 	}
 }

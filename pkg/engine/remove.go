@@ -29,6 +29,16 @@ type removal struct {
 	// through, above v, is the newest version phase 1 committed with it, which
 	// release settles through: a clone's copies and the writes above it.
 	through journal.Version
+	// free gives back the room r holds among the removals with work in memory
+	// (reserve), nil for a clone's, whose run holds it.
+	free func()
+}
+
+// giveBack gives back r's room, once.
+func (r *removal) giveBack() {
+	if r.free != nil {
+		r.free()
+	}
 }
 
 // guard takes file f's guard for a removal of x and marks x in flight,
@@ -130,11 +140,30 @@ func (e *Engine) awaitGuard(ctx context.Context, f entity.FileID, fe *fileEntry)
 // begin takes f's guard for a removal of kind over x, as guard does, then
 // waits out a batch in flight on f, so no commit that starts after it
 // overtakes that batch; the guard is released again if the wait ends first.
+// Before the guard, it reserves the removal's room in memory, which release
+// gives back; a clone's run reserved its own.
 func (e *Engine) begin(ctx context.Context, b *binding, f entity.FileID, kind entity.RemovalKind, x entity.Extent) (*removal, error) {
+	var free func()
+
+	if kind != entity.RemoveClone {
+		var err error
+
+		if free, err = b.gc.queue.reserve(); err != nil {
+			return nil, err
+		}
+	}
+
 	r, err := e.guard(ctx, b, f, kind, x)
 	if err != nil {
+		if free != nil {
+			free()
+		}
+
 		return nil, err
 	}
+
+	r.free = free
+
 	if err := e.waitBatch(ctx, f); err != nil {
 		e.release(r, false)
 		return nil, err
@@ -163,6 +192,8 @@ func (e *Engine) guardOf(f entity.FileID) <-chan struct{} {
 // is noted for the group commit, in that order. One whose phase 1 did not
 // commit settles only when unstage asks it to, for a terminal failure.
 func (e *Engine) release(r *removal, settle bool) {
+	r.giveBack() // before a waiter on the guard wakes and reserves its own
+
 	fe := e.files.lockFor(r.f)
 	fe.unguard()
 	var oldest time.Time
@@ -308,7 +339,7 @@ func (e *Engine) Delete(ctx context.Context, s entity.ShareID, f entity.FileID) 
 	defer b.gate.leave()
 	r, err := e.begin(ctx, b, f, entity.RemoveRelease, entity.ExtentOf(0, entity.EndOfFile))
 	if errors.Is(err, errRegistered) {
-		return e.behindClone(b, f), nil
+		return e.behindClone(b, f)
 	}
 	if err != nil {
 		return nil, undropped(err)
@@ -383,7 +414,12 @@ var errRegistered = errors.New("engine: a clone holds the file")
 // clone's end waking the release, so a release behind a clone answers up to
 // offload.retry_max late, a minute by default. Wake it from the clone's end if
 // that delay shows.
-func (e *Engine) behindClone(b *binding, f entity.FileID) <-chan error {
+func (e *Engine) behindClone(b *binding, f entity.FileID) (<-chan error, error) {
+	free, err := b.gc.queue.reserve()
+	if err != nil {
+		return nil, err
+	}
+
 	ch := make(chan error, 1) // buffered: a run never blocks on a caller gone
 
 	b.gc.queue.addObligation(&obligation{
@@ -394,14 +430,21 @@ func (e *Engine) behindClone(b *binding, f entity.FileID) <-chan error {
 			if e.registered(f) {
 				return itemRetryUncounted
 			}
+
+			free()
+
 			ch <- delayClone()
+
 			return itemDone
 		},
 		end: func() {
+			free()
+
 			ch <- errClosed
 		},
 	})
-	return ch
+
+	return ch, nil
 }
 
 // registered reports whether a clone holds file f.
@@ -724,6 +767,7 @@ func (e *Engine) unstage(r *removal, err error) {
 		},
 		// Ended first, it leaves the file and its marker to the next start,
 		// as a phase 1 cut short does.
+		end: r.giveBack,
 	})
 }
 

@@ -260,6 +260,8 @@ func TestADropFreesTheGuardOfATruncateBetweenTwoRetries(t *testing.T) {
 		t.Error("the truncate's guard is still held after Drop")
 	}
 
+	u.wantSlots(t, "the truncate ended with its share", 0)
+
 	if got := u.e.FileEntries(); got != 0 {
 		t.Errorf("%d file entries after Drop, want 0", got)
 	}

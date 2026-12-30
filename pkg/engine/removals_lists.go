@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
+	"github.com/cubbit/dittofs/pkg/vfs/vfserr"
 	"github.com/cubbit/dittofs/pkg/workqueue"
 )
 
@@ -84,7 +85,9 @@ type removalLists struct {
 	// memory something, so their lists are kept.
 	refused map[entity.ShardID]map[workqueue.Key]bool
 	// swept is each share's count of dropped keys at its last sweep.
-	swept  map[entity.ShardID]uint64
+	swept map[entity.ShardID]uint64
+	// slots is the removals holding work in memory (reserve).
+	slots  int
 	closed bool
 	next   chan struct{} // closed as the next run begins
 }
@@ -108,6 +111,61 @@ func newRemovalLists(e *Engine, q *journalQueue) *removalLists {
 		swept:    map[entity.ShardID]uint64{},
 		next:     make(chan struct{}),
 	}
+}
+
+// reserve counts one removal that is about to hold work in memory, before its
+// journal step and with no guard held, and answers what gives its room back,
+// once however often it is called. At the removal source's total it counts
+// nothing and answers DelayResources (RFC 24 §5.1): a removal between its
+// journal step and its phase 1 lives in memory alone, its guard held, so a
+// store that stops committing would otherwise pile them up without end.
+//
+// decision: every truncate, deallocate, release and clone reserves, a grow
+// among them, since only the journal step tells a grow from a cut. A grow so
+// answers DelayResources at the cap too, though it leaves nothing in memory.
+// Reserve after the size is known if grows are seen refused at the cap.
+func (q *journalQueue) reserve() (free func(), err error) {
+	if q == nil {
+		return func() {}, nil
+	}
+
+	l := q.removals
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.slots >= q.sources[removalWork].limits.Total {
+		return nil, &vfserr.Delay{Cause: vfserr.DelayResources}
+	}
+
+	return l.countSlot(), nil
+}
+
+// reserveRebuilt is reserve for a clone rebuilt from what a crash left, which
+// is counted past the cap too: its marker or its removal record is already on
+// disk, and no caller waits to be told to retry.
+func (q *journalQueue) reserveRebuilt() (free func()) {
+	if q == nil {
+		return func() {}
+	}
+
+	q.removals.mu.Lock()
+	defer q.removals.mu.Unlock()
+
+	return q.removals.countSlot()
+}
+
+// countSlot counts one removal and answers what uncounts it. The caller holds
+// l.mu.
+func (l *removalLists) countSlot() func() {
+	l.slots++
+
+	return sync.OnceFunc(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+
+		l.slots--
+	})
 }
 
 // removalKeyOf is the key of file f's removals.

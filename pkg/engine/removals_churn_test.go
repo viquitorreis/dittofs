@@ -354,6 +354,9 @@ func (c *churn) check(t *testing.T) {
 	c.until(t, "every removal finished", func() bool {
 		return len(c.unfinished(t, c.one)) == 0 && len(c.unfinished(t, c.two)) == 0
 	})
+	c.until(t, "no removal left in memory", func() bool {
+		return c.e.SlotsInUse() == 0
+	})
 }
 
 // one step of the churn.
@@ -483,5 +486,9 @@ func (c *churn) dropTwo(t *testing.T) {
 		if c.e.GuardHeld(f.id) {
 			t.Errorf("file %d is guarded after the Drop", i)
 		}
+	}
+
+	if got := c.e.SlotsInUse(); got != 0 {
+		t.Errorf("%d removals counted in memory after the Drop, want 0", got)
 	}
 }
