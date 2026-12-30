@@ -8,6 +8,7 @@ import (
 	"iter"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/cubbit/dittofs/pkg/journal"
 	"github.com/cubbit/dittofs/pkg/metadata/entity"
@@ -547,9 +548,9 @@ func (e *Engine) Copy(ctx context.Context, srcShare entity.ShareID, src entity.F
 
 // cloneRun is one clone past its admission: its two files and bindings,
 // their registrations, its spec, the source's held runs it copies, one copy
-// write each, the source extents a rebuilt clone's destination already
-// holds copies of, the reservation taken for them, and once its copies are
-// synced, the newest copy's version.
+// write each, how far its sizing came, the source extents the destination
+// already holds synced copies of, the reservation taken for the rest, and the
+// newest copy's version.
 type cloneRun struct {
 	sb, db    *binding
 	src, dst  entity.FileID
@@ -558,7 +559,8 @@ type cloneRun struct {
 	preparing atomic.Bool     // in its step 1, on its call: not joined until it is done
 	rs, rd    *reg
 	spec      journal.CloneSpec
-	runs      []journal.Held
+	runs      []journal.Held   // those left to copy
+	sized     int64            // the bytes of the extent size resolved, their runs in runs
 	kept      []journal.Extent // source offsets: copies are not made again for them
 	res       Reservation      // nil when none is held
 	copied    bool             // the copies are written and synced
@@ -614,7 +616,7 @@ func (e *Engine) prepare(ctx context.Context, c *cloneRun, x vfserr.Extent) erro
 	c.spec = journal.CloneSpec{SrcShare: journal.ShareID(c.sb.share.ID), Src: fileID(c.src),
 		SrcOff: x.SrcOff, DstOff: x.DstOff, Len: x.Len}
 
-	asOf, err := e.size(ctx, c, true)
+	asOf, err := e.size(ctx, c, true, neverOver)
 	if err != nil {
 		if answeredRefusal(err) || errors.Is(err, vfserr.ErrStale) { // a stale source is the store's answer, as narrow maps it
 			return err
@@ -632,6 +634,11 @@ func (e *Engine) prepare(ctx context.Context, c *cloneRun, x vfserr.Extent) erro
 // handle every record byte and write the copies need, so no copy is refused
 // part-way. It answers the newest version the source was read at.
 //
+// It goes on from the window the last call of it came to, and answers
+// errRunOver when over cuts it between two windows. A refused reservation
+// has the next call start from the first window: what offload took while the
+// clone waited is not copied.
+//
 // The reservation is answered by the refusal table. With client set, a clone
 // of a caller waits for a version raise, and counts and logs each refusal;
 // the removal loop's size, with client unset, takes the table's answer only,
@@ -640,13 +647,15 @@ func (e *Engine) prepare(ctx context.Context, c *cloneRun, x vfserr.Extent) erro
 // ponytail: a clone reads its source's held bytes twice, here to size them
 // and in its copies. Give the handle RFC 1 §3.7's Extents to size without
 // reading when clone time on journal-held sources shows in a profile.
-func (e *Engine) size(ctx context.Context, c *cloneRun, client bool) (journal.Version, error) {
+func (e *Engine) size(
+	ctx context.Context, c *cloneRun, client bool, over func() bool,
+) (journal.Version, error) {
 	end := c.spec.SrcOff + c.spec.Len
 	buf := make([]byte, min(copyBuf, c.spec.Len))
 	var asOf journal.Version
 	var n int64
-	c.runs = c.runs[:0]
-	for off := c.spec.SrcOff; off < end; off += int64(len(buf)) {
+
+	for off := c.spec.SrcOff + c.sized; off < end; off += int64(len(buf)) {
 		w := buf[:min(int64(len(buf)), end-off)]
 		_, _, held, at, err := c.sb.h.ReadAt(ctx, fileID(c.src), off, w)
 		if err != nil {
@@ -656,8 +665,14 @@ func (e *Engine) size(ctx context.Context, c *cloneRun, client bool) (journal.Ve
 			return journal.Version{}, err
 		}
 		c.runs = append(c.runs, held...)
+		c.sized += int64(len(w))
 		asOf = newer(asOf, at)
+
+		if c.sized < c.spec.Len && over() {
+			return journal.Version{}, errRunOver
+		}
 	}
+	c.kept = merged(c.kept)
 	c.runs = uncovered(c.runs, c.kept)
 	for _, h := range c.runs {
 		n += c.db.j.WriteCharge(h.Extent.Len)
@@ -685,6 +700,8 @@ func (e *Engine) size(ctx context.Context, c *cloneRun, client bool) (journal.Ve
 		}
 
 		if err != nil {
+			c.unsize()
+
 			return journal.Version{}, err
 		}
 
@@ -778,16 +795,17 @@ func (e *Engine) runClone(c *cloneRun) {
 		e.endClone(c, err)
 		return
 	}
-	if e.attempt(ctx, c, r) != itemDone {
+
+	if e.attempt(ctx, c, r, neverOver) != itemDone {
 		e.retryClone(c, r)
 	}
 }
 
-// attempt runs what the clone has left past its journal step: its copies
-// and the destination's sync, unless done, then its phase 1, bounded by the
+// attempt runs what the clone has left past its journal step: its copies in
+// synced batches, until over cuts them, then its phase 1, bounded by the
 // conflict bound. It answers itemDone once its phase 1 committed, its phase
-// 2 posted to the loop, or once the clone ended; itemRetry for the loop to
-// run it again, itemRetryUncounted while it waits for journal space.
+// 2 posted to the loop, or once the clone ended; another answer for the loop
+// to run it again (copyAll), itemRetry when phase 1 failed.
 //
 // decision: once the journal step dropped the destination extent no undo
 // exists, so a copy, a sync or a phase 1 that fails is retried by the loop
@@ -801,11 +819,13 @@ func (e *Engine) runClone(c *cloneRun) {
 // registrations until Close, which leaves the clone to the next start's
 // rebuild from the journal's marker. Withdraw it if a clone can ever be
 // undone after its journal step.
-func (e *Engine) attempt(ctx context.Context, c *cloneRun, r *removal) answer {
+func (e *Engine) attempt(
+	ctx context.Context, c *cloneRun, r *removal, over func() bool,
+) answer {
 	if !c.copied {
-		if err := e.copyAll(ctx, c); err != nil {
+		if a, err := e.copyAll(ctx, c, over); err != nil {
 			switch {
-			case ctx.Err() != nil:
+			case ctx.Err() != nil, errors.Is(err, errRunOver):
 			case errors.Is(err, journal.ErrJournalReadOnly):
 				// Refused until the journal is reopened: noteReadOnly logs
 				// the state once, not once per retry.
@@ -819,12 +839,13 @@ func (e *Engine) attempt(ctx context.Context, c *cloneRun, r *removal) answer {
 				// Count it if a clone is seen waiting with nothing of the
 				// journal's own reporting the shortage.
 				e.d.Logger.Debug("a clone's copies wait for journal space: retried", "src", c.src, "dst", c.dst, "err", err)
-				return itemRetryUncounted
 			default:
 				e.d.Logger.Error("a clone's copies failed after its journal step: retried", "src", c.src, "dst", c.dst, "err", err)
 			}
-			return itemRetry
+
+			return a
 		}
+
 		c.copied = true
 	}
 	pctx, cancel := e.bounded(ctx)
@@ -855,12 +876,64 @@ func (e *Engine) attempt(ctx context.Context, c *cloneRun, r *removal) answer {
 	return itemRetry
 }
 
-// copyAll writes the clone's copies through a reservation, sized again
-// unless step 1's is still held, syncs the destination and closes the
-// reservation.
-func (e *Engine) copyAll(ctx context.Context, c *cloneRun) error {
+// removalRunTime is how long a run of the removal work goes on starting work:
+// past it, a clone's sizing starts no further window and its copies no
+// further batch, and the next run goes on from there. The rest of the run's
+// deadline is for what it started to end.
+const removalRunTime = 10 * time.Second
+
+// errRunOver cuts a clone's sizing or copies at the end of a run's time. It
+// is no failure: the next run goes on from where they came to.
+var errRunOver = errors.New("engine: a clone's run is over: the next goes on")
+
+// errCopyLost fails a batch of a clone's copies the journal lost some of
+// before they were durable.
+var errCopyLost = errors.New("engine: a clone's copies were lost before their sync")
+
+// neverOver is the time of a clone outside the removal work, which has no
+// end: its caller's goroutine, and its own, hold up no other file.
+func neverOver() bool { return false }
+
+// runTime answers what reports a run that starts now past its removalRunTime.
+func (e *Engine) runTime() func() bool {
+	end := e.d.Clock.Elapsed() + removalRunTime
+
+	return func() bool {
+		return e.d.Clock.Elapsed() >= end
+	}
+}
+
+// unsize forgets c's sizing, so the next one starts from the first window.
+func (c *cloneRun) unsize() {
+	c.runs, c.sized = nil, 0
+}
+
+// copyAll writes the clone's copies in batches of at most copyBuf bytes, each
+// synced before the next, through a reservation, sized first unless one is
+// held. A batch synced is never copied again (kept). It answers itemDone and
+// nil once no run is left. With an error, the clone is run again:
+// itemAdvanced when a batch was synced, itemGoesOn when only its sizing
+// came further, itemRetryUncounted when it waits for journal space, and
+// itemRetry when nothing of it advanced.
+//
+// The first window and the first batch of a run always start, whatever over
+// reports, so a clone goes on however slow its source is.
+//
+// decision: a clone cut between two batches keeps its reservation, and the
+// share's capacity with it, until the run that copies the rest, or its end
+// (settleClone). Given back, the clone could be refused for space halfway,
+// behind the writes it holds off. Give it back if a share is seen refusing
+// writes behind a waiting clone's reservation.
+//
+// ponytail: one sync of the destination for each copyBuf bytes, where one
+// used to cover the whole clone. Copy larger batches if a clone's time is
+// seen going to its syncs.
+func (e *Engine) copyAll(
+	ctx context.Context, c *cloneRun, over func() bool,
+) (answer, error) {
 	if c.res == nil {
-		_, err := e.size(ctx, c, false)
+		from := c.sized
+		_, err := e.size(ctx, c, false, over)
 
 		var d *vfserr.Delay
 
@@ -868,28 +941,121 @@ func (e *Engine) copyAll(ctx context.Context, c *cloneRun) error {
 		space := errors.As(err, &d) && d.Cause == vfserr.DelayCapacity
 		c.rs.space.Store(space)
 		c.rd.space.Store(space)
-		if err != nil {
-			return err
+
+		switch {
+		case err == nil:
+		case space:
+			return itemRetryUncounted, err
+		case c.sized > from:
+			return itemGoesOn, err
+		default:
+			return itemRetry, err
 		}
 	}
-	newest, err := e.copyRuns(ctx, c)
+
+	failed := itemRetry
+	buf := make([]byte, copyBuf)
+
+	for {
+		kept, err := e.copyBatch(ctx, c, buf)
+		if kept {
+			failed = itemAdvanced
+		}
+
+		if err == nil && len(c.runs) > 0 {
+			if !over() {
+				continue
+			}
+
+			return failed, errRunOver
+		}
+
+		if c.res != nil {
+			if cerr := c.res.Close(); err == nil && cerr != nil {
+				err = cerr
+			}
+
+			c.res = nil
+		}
+
+		if err != nil {
+			c.unsize()
+
+			return failed, err
+		}
+
+		return itemDone, nil
+	}
+}
+
+// copyBatch copies the first runs left, as many as copyBuf bytes take, syncs
+// the destination, and moves what the sync made durable from the runs to
+// those kept. It reports whether the batch left the clone less to copy; a copy
+// lost fails it.
+func (e *Engine) copyBatch(ctx context.Context, c *cloneRun, buf []byte) (bool, error) {
+	n, size := 0, int64(0)
+
+	for n < len(c.runs) && size+c.runs[n].Extent.Len <= int64(len(buf)) {
+		size += c.runs[n].Extent.Len
+		n++
+	}
+
+	copies, err := e.copyRuns(ctx, c, c.runs[:n], buf)
 	if err == nil {
 		err = e.sync(ctx, c.db, fileID(c.dst))
 	}
-	if c.res != nil {
-		if cerr := c.res.Close(); err == nil && cerr != nil {
-			err = cerr
-		}
-		c.res = nil
+
+	if err != nil {
+		return false, err
 	}
-	c.newest = newer(c.newest, newest) // a failed attempt's copies are committed too, by the one that succeeds
-	return err
+
+	c.runs = c.runs[n:]
+	kept, whole := e.keptCopies(c, copies)
+	c.kept = append(c.kept, kept...)
+
+	if !whole {
+		return len(kept) > 0, errCopyLost
+	}
+
+	return true, nil
 }
 
-// copyRuns copies every source run size kept into the destination,
-// through the reservation, each a pending write of the destination's above
-// the clone's version, with no Done, as no client write is charged; it
-// answers the newest copy's version. A run the journal no longer holds is
+// keptCopies is the source extents copies, synced, still cover, and whether
+// that is all of them: a loss before the sync took its writes out of the
+// entry, or marked the runs of them it lost.
+func (e *Engine) keptCopies(c *cloneRun, copies []journal.Held) ([]journal.Extent, bool) {
+	fe := e.files.lockFor(c.dst)
+	defer e.files.unlock(c.dst, fe)
+
+	var kept []journal.Extent
+
+	whole := true
+
+	for _, w := range copies {
+		i, ok := slices.BinarySearchFunc(fe.ops, w.Version, func(op pendingOp, v journal.Version) int {
+			return op.version.Compare(v)
+		})
+		if !ok {
+			whole = false
+
+			continue
+		}
+
+		whole = whole && len(fe.ops[i].lost) == 0
+		kept = append(kept, keptRuns(replayStep{
+			extent: w.Extent,
+			lost:   fe.ops[i].lost,
+		}, c.spec)...)
+	}
+
+	return kept, whole
+}
+
+// copyRuns copies runs, of those size kept, into the destination, through the
+// reservation, each a pending write of the destination's above the clone's
+// version, with no Done, as no client write is charged; it answers the copies
+// it wrote, and raises the clone's newest to them, those of a batch that
+// fails included, as they are committed too. A run the journal no longer holds is
 // copied as far as it still holds it: the rest is the source's uncarved
 // content, which the destination reads lost, never zeros.
 //
@@ -904,39 +1070,44 @@ func (e *Engine) copyAll(ctx context.Context, c *cloneRun) error {
 // answer ErrDelay through the clone, so a ref an offload commits over the
 // piece meanwhile carries the same bytes at or above its version, and that
 // ref's chunk stays live while the ref names it.
-func (e *Engine) copyRuns(ctx context.Context, c *cloneRun) (journal.Version, error) {
-	var newest journal.Version
-	if len(c.runs) == 0 {
-		return newest, nil
-	}
+func (e *Engine) copyRuns(
+	ctx context.Context, c *cloneRun, runs []journal.Held, buf []byte,
+) ([]journal.Held, error) {
+	var copies []journal.Held
+
 	now := e.d.Clock.Now()
 	mtime := now.UnixNano()
 	if c.suspend&entity.TimeModify != 0 {
 		mtime = 0 // the journal's mark of a write that leaves the modification time alone
 	}
-	buf := make([]byte, copyBuf)
-	for _, run := range c.runs {
+
+	for _, run := range runs {
 		p := buf[:run.Extent.Len]
 		_, _, held, _, err := c.sb.h.ReadAt(ctx, fileID(c.src), run.Extent.Off, p)
 		if err != nil {
-			return newest, err
+			return copies, err
 		}
 		for _, h := range held {
 			at := h.Extent.Off - run.Extent.Off
 			off := c.spec.DstOff + h.Extent.Off - c.spec.SrcOff
 			v, err := c.res.WriteAt(ctx, fileID(c.dst), off, p[at:at+h.Extent.Len], mtime)
 			if err != nil {
-				return newest, err
+				return copies, err
 			}
 			fe := e.files.lockFor(c.dst)
 			fe.insert(pendingOp{version: v, kind: opWrite, extent: journal.Extent{Off: off, Len: h.Extent.Len},
 				at: now, setsMtime: mtime != 0, copy: true})
 			e.files.unlock(c.dst, fe)
 			e.issued(c.db.vl, v)
-			newest = newer(newest, v)
+			c.newest = newer(c.newest, v)
+			copies = append(copies, journal.Held{
+				Extent:  journal.Extent{Off: off, Len: h.Extent.Len},
+				Version: v,
+			})
 		}
 	}
-	return newest, nil
+
+	return copies, nil
 }
 
 // tryClonePhase1 runs the clone's phase 1 once: the destination's pending
@@ -1025,7 +1196,7 @@ func (e *Engine) retryClone(c *cloneRun, r *removal) {
 // journal step, r its removal of the destination extent.
 func (e *Engine) cloneItem(c *cloneRun, r *removal) *loopItem {
 	return &loopItem{b: c.db, f: c.dst, kind: entity.RemoveClone,
-		run: func(ctx context.Context) answer { return e.attempt(ctx, c, r) },
+		run: func(ctx context.Context) answer { return e.attempt(ctx, c, r, e.runTime()) },
 		end: func() { e.endClone(c, errLoopEnded) },
 	}
 }

@@ -22,6 +22,7 @@ const (
 	itemRetry                            // it failed: retried after the backoff, counted toward a stall
 	itemRetryUncounted                   // it is held by something outside it: retried, never counted
 	itemAdvanced                         // it advanced and has more to do: run again at once, its failures reset
+	itemGoesOn                           // came further: run again at once, its failures kept
 )
 
 // runResult is a phase-2 run's outcome, one bounded Resume and the prune
@@ -277,6 +278,8 @@ func (l *removalLoop) step(it *loopItem) {
 	case itemAdvanced:
 		l.unstall(it)
 		it.fails, backoff = 0, 0
+	case itemGoesOn:
+		backoff = 0
 	case itemRetry:
 		if it.fails == 0 {
 			it.since = l.e.d.Clock.Elapsed()

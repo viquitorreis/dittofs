@@ -558,6 +558,15 @@ func (e *Engine) LoopParked(s entity.ShareID) bool {
 	return b.gc.removals.parked.Load() && b.gc.queue.removalsQuiet()
 }
 
+// KeptOfClone is how many extents the clone running into dst keeps as copied,
+// for a caller on the goroutine that copies it.
+func (e *Engine) KeptOfClone(dst entity.FileID) int {
+	fe := e.files.lockOf(dst)
+	defer e.files.unlock(dst, fe)
+
+	return len(fe.running().kept)
+}
+
 // Registrations is the count of f's source and destination registrations.
 func (e *Engine) Registrations(f entity.FileID) (src, dst int) {
 	fe := e.files.lockOf(f)

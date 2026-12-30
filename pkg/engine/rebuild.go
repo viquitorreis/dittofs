@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -151,10 +152,12 @@ func (e *Engine) rebuildMarker(ctx context.Context, o *opened, b *binding, f ent
 // keptRuns is the source extents a copy s the journal holds covers: the
 // copy's extent but its lost runs, moved to the source's offsets.
 func keptRuns(s replayStep, spec journal.CloneSpec) []journal.Extent {
-	held := []journal.Held{{Extent: s.extent}}
-	for _, l := range s.lost {
-		held = uncovered(held, []journal.Extent{{Off: l.Offset, Len: l.Length}})
+	lost := make([]journal.Extent, len(s.lost))
+	for i, l := range s.lost {
+		lost[i] = journal.Extent{Off: l.Offset, Len: l.Length}
 	}
+
+	held := uncovered([]journal.Held{{Extent: s.extent}}, merged(lost))
 
 	out := make([]journal.Extent, len(held))
 	for i, h := range held {
@@ -164,13 +167,64 @@ func keptRuns(s replayStep, spec journal.CloneSpec) []journal.Extent {
 	return out
 }
 
-// uncovered is runs with every byte kept covers cut out.
-func uncovered(runs []journal.Held, kept []journal.Extent) []journal.Held {
-	for _, k := range kept {
-		runs = cutOut(runs, k, func(journal.Held) bool { return true })
+// merged is xs, sorted in place, with those that touch or overlap joined.
+func merged(xs []journal.Extent) []journal.Extent {
+	slices.SortFunc(xs, func(a, b journal.Extent) int {
+		return cmp.Compare(a.Off, b.Off)
+	})
+
+	out := xs[:0]
+
+	for _, x := range xs {
+		if n := len(out); n > 0 && x.Off <= opEnd(out[n-1]) {
+			out[n-1].Len = max(opEnd(out[n-1]), opEnd(x)) - out[n-1].Off
+			continue
+		}
+
+		out = append(out, x)
 	}
 
-	return runs
+	return out
+}
+
+// uncovered is runs with every byte kept covers cut out, in one pass over
+// both: runs in offset order, kept as merged leaves it.
+func uncovered(runs []journal.Held, kept []journal.Extent) []journal.Held {
+	if len(kept) == 0 {
+		return runs
+	}
+
+	var left []journal.Held
+
+	next := 0
+
+	for _, h := range runs {
+		off, end := h.Extent.Off, opEnd(h.Extent)
+
+		for next < len(kept) && opEnd(kept[next]) <= off {
+			next++
+		}
+
+		for _, k := range kept[next:] {
+			if k.Off >= end {
+				break
+			}
+
+			if off < k.Off {
+				x := journal.Extent{Off: off, Len: k.Off - off}
+				left = append(left, journal.Held{Extent: x, Version: h.Version})
+			}
+
+			off = opEnd(k)
+		}
+
+		if off < end {
+			x := journal.Extent{Off: off, Len: end - off}
+			left = append(left, journal.Held{Extent: x, Version: h.Version})
+		}
+	}
+
+	return left
 }
 
 // cutOut is runs with k cut out of each run cuts reports true for, the
