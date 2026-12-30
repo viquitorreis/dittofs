@@ -85,6 +85,10 @@ type removalLists struct {
 
 	runs  [runResults]atomic.Int64
 	steps atomic.Int64
+	// offered is the RemovalPending events: one each time a removal or work in
+	// memory is listed for a file, and one per file the rebuild of a share or a
+	// rescan reads in the index. A file posted again from its list is none.
+	offered atomic.Int64
 
 	mu    timedMutex // area work_queue
 	lists map[workqueue.Key]*removalList
@@ -219,12 +223,31 @@ func (l *removalLists) add(b *binding, f entity.FileID, removals ...listedRemova
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	switch list, kept := l.keep(b, f, removals); {
-	case kept:
-		l.post(removalKeyOf(b, f), list)
-	case list != nil:
-		l.lose(list)
+	list, kept := l.keep(b, f, removals)
+	if list == nil {
+		return
 	}
+
+	heard := l.pending()
+
+	switch {
+	case !kept:
+		l.lose(list)
+	case heard:
+		l.post(removalKeyOf(b, f), list)
+	}
+}
+
+// pending counts the RemovalPending event of a file just listed, and reports
+// false for one a test's seam loses: its list waits for the next rescan.
+func (l *removalLists) pending() bool {
+	if l.e.losesEvent(eventRemovalPending) {
+		return false
+	}
+
+	l.offered.Add(1)
+
+	return true
 }
 
 // keep puts removals on f's list, one per version, and answers the list. It
@@ -356,6 +379,8 @@ func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqu
 	l.mu.Unlock()
 
 	if !indexed {
+		var last entity.FileID // the index lists a file's removals together
+
 		for u, err := range l.e.d.Content.UnfinishedRemovals(
 			ctx,
 			b.share.ID,
@@ -369,6 +394,11 @@ func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqu
 					b.share.ID,
 					err,
 				)
+			}
+
+			if u.File != last {
+				last = u.File
+				l.offered.Add(1)
 			}
 
 			l.found(b, u, err)

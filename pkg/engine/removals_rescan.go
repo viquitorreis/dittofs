@@ -401,6 +401,10 @@ func (l *removalLists) offerFile(b *binding, f entity.FileID, found []foundRemov
 	known := l.lists[k] != nil
 
 	list, kept := l.keepFound(b, f, found)
+	if list != nil {
+		l.offered.Add(1)
+	}
+
 	if !kept {
 		return false
 	}

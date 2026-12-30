@@ -139,8 +139,9 @@ type Engine struct {
 		draining atomic.Pointer[func()]            // Close's wait for the lifecycle calls
 		refused  atomic.Pointer[func()]            // a refused call about to wait for the raise
 		passing  atomic.Pointer[func()]            // a share pass started, before its sync begins
-		// dropping is asked once per write's event and once per age tick, by
-		// the name Stats counts it under, and answers whether to lose it whole.
+		// dropping is asked once per write's event, once per removal's and once
+		// per age tick, by the name Stats counts it under, and answers whether
+		// to lose it whole.
 		dropping atomic.Pointer[func(event string) bool]
 	}
 	// refusals is engine_write_refusals_total, the writes answered as refused.

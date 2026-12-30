@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -159,7 +160,12 @@ type rescanRig struct {
 // in the removal source, the engine not started. A failing file and a rescan
 // both wait a whole period, so no test's outcome rests on a rescan after a
 // loss coming sooner.
-func rescanBubble(t *testing.T, n, room int, f func(t *testing.T, r *rescanRig)) {
+func rescanBubble(
+	t *testing.T,
+	n, room int,
+	f func(t *testing.T, r *rescanRig),
+	deps ...func(*engine.Deps),
+) {
 	t.Helper()
 
 	r := &rescanRig{
@@ -173,10 +179,10 @@ func rescanBubble(t *testing.T, n, room int, f func(t *testing.T, r *rescanRig))
 		r.e.SetWorkTotals(0, n*room)
 		r.period(t, rescanPeriod)
 		f(t, r)
-	}, onResume(r.runs.resume), func(d *engine.Deps) {
+	}, append(deps, onResume(r.runs.resume), func(d *engine.Deps) {
 		r.index.Content = d.Content
 		d.Content = r.index
-	})
+	})...)
 }
 
 // period applies d as removal.rescan and as every retry's wait.
@@ -665,6 +671,41 @@ func TestARescanTheQueueStopsWaitsForThePeriod(t *testing.T) {
 		r.wait(rescanGap - 1)
 		r.wantLeft(t, "the room given back", s, 0, failing)
 		r.wantLeft(t, "just before the period", s, 1, f)
+
+		r.wait(1)
+		r.wantLeft(t, "at the period", s, 0, f)
+	})
+}
+
+// A file listed while a rescan reads the index, its notice lost, is refused by
+// that rescan's own post: it is no more reason to bring the next one forward
+// than any other file the rescan stops at.
+func TestARescanRefusingAListedFileWaitsForThePeriod(t *testing.T) {
+	// Room for one file a share and two in all, so the second is listed.
+	rescanBubble(t, 2, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.early(t)
+		r.start(t, r.shares...)
+
+		f := r.stored(t, s, 1)[0]
+		read := r.index.park(t, 0)
+		r.wait(rescanPeriod)
+		reachedGate(t, "the rescan's read", read.gate)
+
+		release := r.full(t, s, 1)
+		r.e.OnQueueEvent(func(event string) bool { return event == "removal_pending" })
+		r.cut(t, s, f)
+		r.e.OnQueueEvent(func(string) bool { return false })
+		read.open()
+		synctest.Wait()
+		release()
+
+		if got := r.e.Stats().RemovalsPending; got != 2 {
+			t.Errorf("RemovalsPending = %d after that rescan, want the file's 2", got)
+		}
+
+		r.wait(rescanPeriod - 1)
+		r.wantLeft(t, "just before the period", s, 2, f)
 
 		r.wait(1)
 		r.wantLeft(t, "at the period", s, 0, f)
@@ -1374,4 +1415,225 @@ func TestARescanRunsNoBatchOfAnAbandonedClone(t *testing.T) {
 	if n := u.unpruned(t, dst); n != 1 {
 		t.Errorf("%d unfinished removals of the file after ten rescans more, want the clone", n)
 	}
+}
+
+// Whatever notices of a removal are lost, for a share's full room or before
+// the queue, every removal is done within the rescans its share's room asks
+// for, with no restart.
+func TestALostRemovalNoticeDelaysARemovalAndNeverLosesIt(t *testing.T) {
+	const (
+		room  = 2
+		files = 8
+	)
+
+	for seed := range uint64(20) {
+		t.Run(fmt.Sprintf("seed %d", seed+1), func(t *testing.T) {
+			rescanBubble(t, 1, room, func(t *testing.T, r *rescanRig) {
+				rng := rand.New(rand.NewPCG(seed+1, 0))
+				s := r.shares[0]
+				r.start(t, s)
+
+				cut := r.files(t, s, files)
+				rng.Shuffle(files, func(i, j int) { cut[i], cut[j] = cut[j], cut[i] })
+
+				release := r.full(t, s, room)
+
+				var asked, lost atomic.Int64
+
+				r.e.OnQueueEvent(func(event string) bool {
+					if event != "removal_pending" {
+						return false
+					}
+
+					asked.Add(1)
+
+					if rng.IntN(2) == 0 {
+						return false
+					}
+
+					lost.Add(1)
+
+					return true
+				})
+
+				r.cut(t, s, cut[:files/2]...)
+				release()
+				r.wantLeft(t, "refused or lost", s, 1, cut[:files/2]...)
+				r.cut(t, s, cut[files/2:]...)
+
+				if got := asked.Load(); got != files {
+					t.Errorf("%d notices, want one for each of the %d removals", got, files)
+				}
+
+				if lost.Load() == 0 {
+					t.Error("no notice was lost, want some")
+				}
+
+				for range files / room {
+					r.wait(rescanPeriod)
+				}
+
+				r.wantLeft(t, "after the rescans", s, 0, cut...)
+
+				if got := r.e.Stats().RemovalsPending; got != 0 {
+					t.Errorf("%d removals pending after the rescans, want 0", got)
+				}
+			})
+		})
+	}
+}
+
+// A file whose notice was lost is offered from its list by the next rescan, not
+// before, and even when that rescan cannot read the index.
+func TestARescanOffersAFileWhoseNoticeWasLost(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		f := r.files(t, s, 1)[0]
+		r.e.OnQueueEvent(func(event string) bool { return event == "removal_pending" })
+		r.cut(t, s, f)
+		r.index.fail(s)
+
+		r.wait(rescanPeriod - 1)
+		r.wantLeft(t, "before the rescan", s, 1, f)
+
+		r.wait(1)
+		r.wantLeft(t, "after the rescan", s, 0, f)
+	})
+}
+
+// refuse truncates file f of share s with x refusing its phase 1, which so
+// waits for a retry with the file's guard held.
+func (r *rescanRig) refuse(
+	t *testing.T,
+	x *refusedRemove,
+	s engine.Share,
+	f entity.FileID,
+) {
+	t.Helper()
+	x.refuse(true)
+
+	if err := r.e.Truncate(t.Context(), s.ID, f, 4); !isDelay(err, vfserr.DelayConflict) {
+		t.Fatalf("Truncate = %v, want DelayConflict", err)
+	}
+
+	synctest.Wait()
+}
+
+// A phase 1 retry whose notice was lost is held by nothing but memory, and
+// keeps its file guarded: the next rescan runs it. A notice not lost is counted.
+func TestARescanRunsAPhase1RetryWhoseNoticeWasLost(t *testing.T) {
+	x := &refusedRemove{}
+
+	rescanBubble(t, 1, 8, func(t *testing.T, r *rescanRig) {
+		x.clock = r.clock
+		s := r.shares[0]
+		r.start(t, s)
+
+		files := r.files(t, s, 2)
+
+		r.e.OnQueueEvent(func(event string) bool { return event == "removal_pending" })
+		r.refuse(t, x, s, files[0])
+		r.e.OnQueueEvent(func(string) bool { return false })
+
+		if got := len(x.times()); got != 1 {
+			t.Errorf("%d tries of phase 1 with its notice lost, want the truncate's own", got)
+		}
+
+		x.refuse(false)
+		r.wait(rescanPeriod - 1)
+
+		if !r.e.GuardHeld(files[0]) {
+			t.Error("the file's guard is free before the rescan, want it held")
+		}
+
+		r.wait(1)
+
+		if r.e.GuardHeld(files[0]) {
+			t.Error("the file is still guarded after the rescan, want its phase 1 run")
+		}
+
+		r.wantLeft(t, "after the rescan", s, 0, files[0])
+
+		events := func() int64 {
+			return r.e.Stats().Journals[bubbleDevice].QueueEvents["removal_pending"]
+		}
+
+		before := events()
+		r.refuse(t, x, s, files[1])
+
+		if got := events() - before; got != 1 {
+			t.Errorf("%d removal_pending events of a phase 1 to retry, want 1", got)
+		}
+
+		x.refuse(false)
+		r.wait(rescanPeriod)
+	}, onRemove(x.remove))
+}
+
+// With room for one file, a rescan offers the one memory alone holds, whose
+// guard is held, before one the store lists too.
+func TestARescanOffersAGuardedFileFirst(t *testing.T) {
+	x := &refusedRemove{}
+
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		x.clock = r.clock
+		s := r.shares[0]
+		r.start(t, s)
+
+		files := r.files(t, s, 2)
+		stored, guarded := files[0], files[1]
+		held := r.runs.hold(t, stored)
+
+		r.e.OnQueueEvent(func(event string) bool { return event == "removal_pending" })
+		r.cut(t, s, stored)
+		r.refuse(t, x, s, guarded)
+		x.refuse(false)
+		r.wait(rescanPeriod)
+
+		if r.e.GuardHeld(guarded) {
+			t.Error("the file is still guarded after the rescan, want its phase 1 run")
+		}
+
+		held.release()
+	}, onRemove(x.remove))
+}
+
+// removal_pending counts one event for each file a start, a Bind or a rescan
+// finds with removals, and one for each removal journaled.
+func TestTheRemovalNoticesAreCounted(t *testing.T) {
+	rescanBubble(t, 2, 8, func(t *testing.T, r *rescanRig) {
+		s, late := r.shares[0], r.shares[1]
+		events := func(when string, want int64) {
+			t.Helper()
+
+			got := r.e.Stats().Journals[bubbleDevice].QueueEvents["removal_pending"]
+			if got != want {
+				t.Errorf("%s: %d removal_pending events, want %d", when, got, want)
+			}
+		}
+
+		r.stored(t, s, 1, 2)
+		r.start(t, s)
+		synctest.Wait()
+		events("a start that found two files", 2)
+
+		r.wait(rescanPeriod)
+		events("a rescan that found none", 2)
+
+		f := r.files(t, s, 1)[0]
+		running := r.runs.hold(t, f)
+		r.cut(t, s, f)
+		events("a truncate", 3)
+
+		r.wait(rescanPeriod)
+		events("a rescan that found its file", 4)
+		running.release()
+		synctest.Wait()
+
+		r.stored(t, late, 2, 1, 1)
+		r.bind(t, late)
+		events("a Bind that found three files", 7)
+	})
 }

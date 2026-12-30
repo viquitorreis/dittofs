@@ -93,7 +93,10 @@ func (l *removalLists) oblige(o *obligation) bool {
 	}
 
 	list.obligations = slices.Insert(list.obligations, at, o)
-	l.post(k, list)
+
+	if l.pending() {
+		l.post(k, list)
+	}
 
 	return true
 }

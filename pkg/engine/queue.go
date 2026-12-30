@@ -614,9 +614,10 @@ func (q *journalQueue) post(i int, key workqueue.Key) bool {
 
 // The events of a work queue, as Stats counts them.
 const (
-	eventDirty    = "dirty"
-	eventAgeTick  = "age_tick"
-	eventPressure = "pressure"
+	eventDirty          = "dirty"
+	eventAgeTick        = "age_tick"
+	eventPressure       = "pressure"
+	eventRemovalPending = "removal_pending"
 )
 
 // losesEvent asks a test's seam whether to lose an event of a work queue.
@@ -633,9 +634,10 @@ func (q *journalQueue) events() map[string]int64 {
 	}
 
 	return map[string]int64{
-		eventDirty:    q.dirtied.Load(),
-		eventAgeTick:  q.ticks.Load(),
-		eventPressure: q.changes.Load(),
+		eventDirty:          q.dirtied.Load(),
+		eventAgeTick:        q.ticks.Load(),
+		eventPressure:       q.changes.Load(),
+		eventRemovalPending: q.removals.offered.Load(),
 	}
 }
 
