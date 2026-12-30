@@ -776,10 +776,14 @@ func (u *unit) retriedClone(t *testing.T, x *refusingClone, src, dst entity.File
 	t.Helper()
 	x.left.Store(1 << 30)
 	errc := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: mib})
+	// The clock stays still until the clone guards dst: moved past the
+	// existence age before that, it has the write below committed by its age.
+	eventually(t, "the clone's first phase 1", func() bool { return x.calls.Load() >= 1 })
 	u.until(t, "a run retrying the clone's phase 1", func() bool { return x.calls.Load() >= 2 })
 	p := u.e.Pending(dst)
-	if len(p) < 2 || p[1].Off != 0 || p[1].Len != mib {
-		t.Fatalf("the destination's pending operations %+v, want the write below and the clone's", p)
+	if len(p) != 3 || p[1].Off != 0 || p[1].Len != mib {
+		t.Fatalf("the destination's pending operations %+v, "+
+			"want the write below, the clone's and its copy", p)
 	}
 	return p[1].Version, errc
 }
