@@ -51,6 +51,7 @@ with a fixed backoff, is moved onto the removal source and deleted.
   body epic 16's pass replaces;
 - every removal obligation the first part's loop ran, durable or in memory, runs as the file's
   removal key on the removal source, backed off between `offload.retry_min` and `offload.retry_max`,
+  at most a third of the self-fence's 30 s unless `offload.retry_min` is longer,
   rebuilt from the unfinished-removal index and re-derived by a rescan from a per-shard cursor; an
   index entry whose removal record is missing or does not decode fails start (fail closed), and an
   undecodable ref or clone-source record stalls only its own file;
@@ -146,7 +147,7 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
 | --- | --- | --- | --- | --- |
 | R1 | One work queue per device journal, one instance of the shared work scheduler with the engine's two sources, offload and removal; a node holds one instance per journal | invariant | RFC 8 §6.1, §6.1.1, §2.6 | T14.1, T14.2, T14.5 |
 | R2 | Each shard bound on the journal is a tenant of both sources, weighted by its share's budget divided among the share's shards on the journal | invariant | RFC 8 §6.1, §2.5 step 6 | T14.1 |
-| R3 | A tenant's backoff runs from `offload.retry_min` to `offload.retry_max`, and a change of either reaches every tenant through `SetTenant` without a restart | MUST | RFC 8 §6.1.1, §8.1; RFC 13 Appendix B | T14.1, T14.5 |
+| R3 | A tenant's backoff runs from `offload.retry_min` to `offload.retry_max`, and a change of either reaches every tenant through `SetTenant` without a restart; a removal tenant's backoff is also at most a third of the self-fence's 30 s unless `offload.retry_min` is longer | MUST | RFC 8 §6.1.1, §8.1; RFC 13 Appendix B | T14.1, T14.5 |
 | R4 | The queue's tenants are rebuilt at start step 6, and its dispatch, the age tick and the removal rescan start at step 7; a share bound to a running engine gains its tenants at once, and an instance first built after step 7 is started where it is built | MUST | RFC 8 §2.5 steps 6 and 7, §2.6, §6.1 | T14.1, T14.3, T14.7 |
 | R5 | `Close` stops the work queue first, with the scheduler's `Stop`, then cancels and joins the age tick and the rescan; a join past its bound leaves what it depends on open and is reported | MUST | RFC 8 §2.5 stop steps 2, 3 and 5 | T14.1, T14.3, T14.7 |
 | R6 | Each instance turns the watchdog loop the node gives it, named for its journal, and the engine closes that loop only once the instance's `Stop` has returned with every run joined and the journal's age tick under way has ended | MUST | RFC 8 §2.6 (as amended here), §6.1.1; RFC 25 §3.5 | T14.1, T14.3 |
@@ -195,7 +196,7 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
 | # | Requirement | Kind | Source | Subtasks |
 | --- | --- | --- | --- | --- |
 | R29 | Phase 2 runs from the work queue: batches within `K` from the removal's cursor until done, each under the metadata deadline | MUST | RFC 8 §8.1 step 5 | T14.5 |
-| R30 | A failed phase-2 run, a bounded `Resume` and the prune after it, returns `Retry` and is backed off between `offload.retry_min` and `offload.retry_max` for as long as the node is the shard's primary, or re-derived by the rescan if its tenant's reservation shrank; a phase-2 batch or a prune failing at the metadata deadline backs off the same way | MUST | RFC 8 §8.1, §11.2 | T14.5, T14.6 |
+| R30 | A failed phase-2 run, a bounded `Resume` and the prune after it, returns `Retry` and is backed off between `offload.retry_min` and `offload.retry_max`, at most a third of the self-fence's 30 s unless `offload.retry_min` is longer, for as long as the node is the shard's primary, or re-derived by the rescan if its tenant's reservation shrank; a phase-2 batch or a prune failing at the metadata deadline backs off the same way | MUST | RFC 8 §8.1, §11.2 | T14.5, T14.6 |
 | R31 | After five consecutive failed runs the removal is `removal_stalled`, naming the file and the removal's kind, cleared by its next run that advances or finishes; the count is kept by the removal; a clone's is unhealthy | MUST | RFC 8 §8.1 | T14.6 |
 | R32 | A pending release, and a truncate or deallocate whose phase 1 its call could not commit, retry phase 1 from the scheduler with no goroutine of their own, keeping the file's guard until phase 1 commits or the retry ends; a failed existence commit after a terminal failure is retried the same way | MUST | RFC 8 §8.1 | T14.6 |
 | R33 | A rebuilt clone's batches run only once `Holds.Served` returns for the source's shard, and that wait is itself a scheduled batch, whose context the scheduler's `Stop` cancels | MUST | RFC 8 §2.5 step 4 | T14.6 |
@@ -318,7 +319,8 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
   step 4 (T14.5), run only while serving: they post that file and go on, and the file's list records
   the entry's error, so its run answers `Retry`, counted, and stalls it (R27) rather than answering
   `Done` over a removal its prefix read cannot see; the file's other entries and the shard's other
-  removals go on. The recorded error clears when a later rescan reads the entry cleanly or finds it
+  removals go on, except that a record that does not decode stops the file's other removals
+  too. The recorded error clears when a later rescan reads the entry cleanly or finds it
   gone, and the file's next run goes on from there. An orphan entry, one whose removal record is
   missing, is never removed by the engine: its file stalls, `removal_stalled` names the file (R31),
   and start step 4 keeps failing closed on it until an operator repairs it, the user's decision of
@@ -583,7 +585,7 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
   state to `offloadDue`, and sends each offload tenant whose binding is put-healthy (D8)
   `BackoffMax` = `OffloadRetryMaxPressure`, restoring
   `OffloadRetryMax` when it turns off; each tick while on re-sends it, so a shard turning put-unhealthy
-  keeps `offload.retry_max`. Removal tenants keep `offload.retry_max`. `QueueEvents` counts `pressure`
+  keeps `offload.retry_max`. Removal tenants keep `offload.retry_max`, capped at a third of the self-fence's 30 s unless `offload.retry_min` is longer. `QueueEvents` counts `pressure`
   changes. A `decision:` at `pressure` says it lands before its posters, epic 18's `admit` and refusal
   path, since the offload plan places the state here and epic 18 calls it. Consumed by epic 18, and by
   epic 16, which reads the flow's health in place of D8.

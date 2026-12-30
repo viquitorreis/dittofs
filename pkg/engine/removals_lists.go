@@ -18,7 +18,7 @@ import (
 // errCloneNotRebuilt is why a file waits behind a clone not done that this node
 // does not run: only a start rebuilds one, with the hold on its source.
 var errCloneNotRebuilt = errors.New(
-	"engine: an unfinished clone waits for a restart to be rebuilt",
+	"engine: waiting behind an unfinished clone",
 )
 
 // listedRemoval is one removal whose record phase 1 committed, or whose
@@ -47,7 +47,7 @@ type removalList struct {
 	streak // of the removals' runs
 }
 
-// lostRemovals is what a full queue made the engine forget of one share.
+// lostRemovals is what a share's full room made the engine forget of it.
 type lostRemovals struct {
 	share  entity.ShareID
 	count  int64
@@ -249,10 +249,10 @@ func (l *removalLists) keep(b *binding, f entity.FileID, removals []listedRemova
 
 // post posts list's key and reports whether the queue holds it. A list with an
 // obligation is kept when the queue refuses it, to be posted again; so is one
-// whose share is no tenant yet, which the add posts. Any other refused by a
-// full queue is dropped: the store holds every removal on it, and the next
-// start lists them again. A list whose run would do nothing is not posted. The
-// caller holds mu.
+// whose share is no tenant yet, which the add posts. Any other refused for its
+// share's full room is dropped: the store holds every removal on it, and the
+// next start lists them again. A list whose run would do nothing is not posted.
+// The caller holds mu.
 //
 // decision: a post of a file in backoff waits for its retry, at most
 // removalRetryMax by default, and does not bring it forward: only the queue
@@ -285,7 +285,7 @@ func (l *removalLists) post(k workqueue.Key, list *removalList) bool {
 	return false
 }
 
-// lose counts the removals not done of a list the queue has no room for.
+// lose counts the removals not done of a list its share has no room for.
 //
 // decision: a removal lost here is counted until a restart, though a later
 // run of its file finishes it, since the run does not know what was lost: the
@@ -849,7 +849,7 @@ func (l *removalLists) endAll(b *stopBound) bool {
 }
 
 // removalFiguresOf is the removals not done of each share on the lists: its
-// obligations, and those a full queue made the engine forget, included.
+// obligations, and those a share's full room made the engine forget, included.
 func (q *journalQueue) removalFiguresOf() map[entity.ShareID]removalFigures {
 	if q == nil {
 		return nil

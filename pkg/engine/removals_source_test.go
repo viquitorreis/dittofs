@@ -885,7 +885,7 @@ func (r *rig) wantCloneLeft(
 		t.Errorf("the clone into %v was finished, with nothing holding its source", f)
 	}
 
-	const why = ": engine: an unfinished clone waits for a restart to be rebuilt"
+	const why = ": engine: waiting behind an unfinished clone"
 
 	conds := r.e.Stats().Shares[sh.ID].Conditions
 
@@ -1075,7 +1075,7 @@ func TestAStalledTruncateSaysWhatItsLastRunWaitedOn(t *testing.T) {
 	}
 
 	u.idleUntil(t, "a stall naming the clone", func() bool {
-		return reason() == "engine: an unfinished clone waits for a restart to be rebuilt"
+		return reason() == "engine: waiting behind an unfinished clone"
 	})
 	behind.Store(false)
 	u.idleUntil(t, "a stall naming only the retry", func() bool {

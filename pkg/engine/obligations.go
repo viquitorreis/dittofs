@@ -187,7 +187,7 @@ func (l *removalLists) settled(list *removalList, o *obligation, a answer) {
 
 // after is called once the run of key k reported. A tenant past its room lets
 // go of a key as its run ends, so a file with work left is posted again; then
-// the lists the full queue refused are, for the room the run left.
+// the lists refused for a share's full room are, for the room the run left.
 //
 // decision: nothing posts a refused file on a timer. It waits for a run of its
 // share to end or for the shares of the queue to change. A run that fails keeps

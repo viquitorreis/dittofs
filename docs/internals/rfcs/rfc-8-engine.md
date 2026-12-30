@@ -3257,7 +3257,9 @@ It masks nothing, so it has no first transaction.
   registry under the file's guard ([§6.4](#6.4%20The%20offload%20guard%20is%20narrow)): a capture adds to it under that
   guard, so no pass captured before the removal can be missed.
 - A failed phase-2 run (a bounded `Resume` and the prune after it) returns `Retry`, and the scheduler backs it off
-  between `offload.retry_min` and `offload.retry_max`, for as long as the node is
+  between `offload.retry_min` and `offload.retry_max`, and for a removal at most a third of the self-fence's
+  30 s ([§11.2](#11.2%20Every%20condition%20in%20RFC%200%20%C2%A710%20has%20its%20engine%20behaviour%20here))
+  unless `offload.retry_min` is longer, for as long as the node is
   the shard's primary, or the rescan re-derives it if its tenant's reservation
   shrank ([§6.1.1](#6.1.1%20The%20shared%20work%20scheduler)). After five consecutive failed runs
   the removal is the condition `removal_stalled`, naming the file and the
