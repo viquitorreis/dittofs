@@ -187,6 +187,62 @@ func TestARetriedReleaseOfAFileAlreadyGoneYieldsNil(t *testing.T) {
 	u.until(t, "the release is pruned", func() bool { return u.unpruned(t, f) == 0 })
 }
 
+// A truncate or a deallocate retried until the store finds its file gone ends
+// unapplied: the write below it is neither answered nor forgotten as if the
+// removal had committed it, and is still the engine's to commit.
+func TestARetriedRemovalOfAFileGoneCommitsNoWriteBelowIt(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *unit, entity.FileID) error
+	}{
+		{"truncate", func(ctx context.Context, u *unit, f entity.FileID) error {
+			return u.e.Truncate(ctx, u.share.ID, f, 4)
+		}},
+		{"deallocate", func(ctx context.Context, u *unit, f entity.FileID) error {
+			return u.e.Deallocate(ctx, u.share.ID, f, 0, 4)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var tries atomic.Int64
+
+			u := newUnit(t, onRemove(func(
+				context.Context, engine.Existence, entity.ShareID, entity.FileID,
+				uint64, metadata.RemoveOp, []metadata.PendingOp,
+			) error {
+				if tries.Add(1) == 1 {
+					return metadata.ErrConflict
+				}
+
+				return entity.ErrStale
+			}))
+			res := enginetest.NewReservations(t)
+			f := u.create(t, "a")
+
+			o, answered := res.Opts()
+			_, err := u.e.Write(t.Context(), u.share.ID, f, 0, fill(16, 'a'), o)
+			answered(err)
+
+			if err := tc.call(t.Context(), u, f); !isDelay(err, vfserr.DelayConflict) {
+				t.Fatalf("the %s = %v, want DelayConflict", tc.name, err)
+			}
+
+			u.until(t, "the retry ends", func() bool { return !u.e.GuardHeld(f) })
+
+			if err := u.e.CommitExistence(t.Context(), u.share.ID, f); err != nil {
+				t.Fatal(err)
+			}
+
+			if n := u.size(t, f); n != 16 {
+				t.Errorf("size %d once the %s ended unapplied, want the write's 16", n, tc.name)
+			}
+
+			if n := res.Outstanding(); n != 0 {
+				t.Errorf("%d writes without their Done, want 0", n)
+			}
+		})
+	}
+}
+
 // A pending release stalled past five retries is removal_stalled; the abort
 // that ends it clears it and its channel yields ErrFileOpen, not
 // ErrUnavailable.
