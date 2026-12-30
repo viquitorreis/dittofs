@@ -254,9 +254,9 @@ func (l *removalLists) keep(b *binding, f entity.FileID, removals []listedRemova
 // start lists them again. A list whose run would do nothing is not posted. The
 // caller holds mu.
 //
-// decision: a post of a file in backoff waits for its retry, up to
-// offload.retry_max, and does not bring it forward: only the queue spaces the
-// attempts of a failing file. Run it at once if that wait shows.
+// decision: a post of a file in backoff waits for its retry, at most
+// removalRetryMax by default, and does not bring it forward: only the queue
+// spaces the attempts of a failing file. Run it at once if that wait shows.
 func (l *removalLists) post(k workqueue.Key, list *removalList) bool {
 	if !list.postable() {
 		return false
@@ -469,10 +469,10 @@ func (l *removalLists) run(ctx context.Context, k workqueue.Key) workqueue.Outco
 //
 // decision: a file a clone is being copied into answers no failure: the
 // store's Resume would run the clone's batches too, before the source is held.
-// It runs again at its backoff, up to a minute after the clone ends, and the
-// clone's own hold, listed meanwhile, waits for that run too: a clone right
-// after a truncate of its destination may answer a second or two late. Post
-// the file from the clone's end instead if that wait shows.
+// It runs again at its backoff, at most removalRetryMax after the clone ends
+// by default, and the clone's own hold, listed meanwhile, waits for that run
+// too: a clone right after a truncate of its destination may answer a second
+// or two late. Post the file from the clone's end instead if that wait shows.
 func (l *removalLists) runRemovals(
 	ctx context.Context,
 	list *removalList,

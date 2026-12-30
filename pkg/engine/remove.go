@@ -411,9 +411,9 @@ var errRegistered = errors.New("engine: a clone holds the file")
 // count no stall: the clone holds the file, not a failure.
 //
 // ponytail: the runs poll the registrations at the backoff rather than the
-// clone's end waking the release, so a release behind a clone answers up to
-// offload.retry_max late, a minute by default. Wake it from the clone's end if
-// that delay shows.
+// clone's end waking the release, so a release behind a clone answers late by
+// up to the wait between two tries, at most removalRetryMax by default. Wake
+// it from the clone's end if that delay shows.
 func (e *Engine) behindClone(b *binding, f entity.FileID) (<-chan error, error) {
 	free, err := b.gc.queue.reserve()
 	if err != nil {
