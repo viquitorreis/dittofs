@@ -68,11 +68,12 @@ const (
 	// wedgeHorizon is how long a wedged removal is left retrying before the
 	// row checks it is still held: past any backoff cap a removal source sets.
 	wedgeHorizon = time.Hour
-)
 
-// removalCap is the removal tenant's backoff cap, offload.retry_max, plus the
-// scheduler's jitter, taken as at most half of it.
-var removalCap = enginetest.Settings.OffloadRetryMax * 3 / 2
+	// removalCap is the longest a failing removal waits between two tries: the
+	// removal source's own cap, not offload.retry_max. No delay of the
+	// scheduler is above it, jitter included (RFC 8 §6.1.1).
+	removalCap = 10 * time.Second
+)
 
 // errPutsDown is every put's answer while the store refuses puts.
 var errPutsDown = fmt.Errorf("puts refused: %w", remote.ErrTransient)
@@ -509,14 +510,15 @@ func TestRFC8B_DrainNamesItsBlocker(t *testing.T) {
 
 // §6.1.1 a stuck run, over the engine's instances: with two tenants holding
 // work, runs of one that ignore their ctx and block in every slot that tenant
-// may hold raise work_queue_stalled naming the source and the tenant within
-// twice RunTimeout, the overdue figure rises, and the other tenant's work
-// still runs; with every slot of the source held by overdue runs and an entry
-// due, liveness fails within the watchdog's bound, naming the scheduler's
-// loop. The lost-dispatch-wakeup leg is the scheduler's own single-instance
-// test, which no engine row can reach.
+// may hold are reported stalled, under the source and that tenant alone, within
+// twice RunTimeout, the overdue count rises by each of them, and the other
+// tenant's work still runs; with every slot of the source held by overdue runs
+// and an entry due, liveness fails within the watchdog's bound, naming the
+// scheduler's loop. The lost-dispatch-wakeup leg is the scheduler's own
+// single-instance test, which no engine row can reach.
 //
-// Overdue is a gauge of the runs overdue now, which the row reads;
+// The row reads the stall from JournalStats.Work, whose Stalled is what
+// work_queue_stalled stands on. Overdue is a gauge of the runs overdue now;
 // engine_work_runs_overdue_total is OverdueRuns, which counts each run once, as
 // it goes overdue. Each blocked run takes one truncate's removal: the row
 // truncates one file per blocked slot and waits for its run before the next, so
@@ -535,7 +537,6 @@ func TestRFC8B_AStuckRun(t *testing.T) {
 	if err := f.E.Bind(bounded(t), f.Second); err != nil {
 		t.Fatalf("Bind the second share: %v", err)
 	}
-	running := func(shard entity.ShardID) int { return shardWork(f, shard).Running }
 
 	// Every slot but one: what one tenant may hold while another holds work.
 	for i := range limits.Concurrency - 1 {
@@ -543,49 +544,93 @@ func TestRFC8B_AStuckRun(t *testing.T) {
 			f.BlockNextRun(removalSource, one)
 		}
 		_, id := f.File(fmt.Sprintf("stuck-%d", i))
-		stuckRemoval(t, f, f.Share.ID, id)
-		settled(t, fmt.Sprintf("stuck run %d dispatched", i+1), func() bool { return running(one) == i+1 })
+		stuckWrite(t, f, f.Share.ID, id)
+		stuckTruncate(t, f, f.Share.ID, id)
+		settled(t, fmt.Sprintf("stuck run %d blocked", i+1), func() bool { return f.BlockedRuns() == i+1 })
 	}
-	theirs := secondOf(t, f, "theirs")
-	if _, err := f.E.Write(bounded(t), f.Second.ID, theirs, 0, pattern(healthFile, 70), engine.WriteOpts{Done: func() {}}); err != nil {
-		t.Fatalf("write the other tenant's file: %v", err)
-	}
+	// Every file is written before the clock moves: a blocked run is a store
+	// call that does not return, and behind one the node fences itself and
+	// refuses writes, though not a truncate down (RFC 8 §11.2).
+	theirs, again := secondOf(t, f, "theirs"), secondOf(t, f, "again")
+	_, due := f.File("due")
+	stuckWrite(t, f, f.Second.ID, theirs)
+	stuckWrite(t, f, f.Second.ID, again)
+	stuckWrite(t, f, f.Share.ID, due)
 
 	// Exactly to the overdue bound, so a raise later than it fails; then the
 	// clock stays still.
 	f.Clock.Advance(2 * limits.RunTimeout)
-	settled(t, "work_queue_stalled raised naming the source and the tenant", func() bool {
-		return healthNamedNumber(f, "work_queue_stalled", uint64(one), removalSource)
+	settled(t, "the removal source stalled for the tenant of the stuck runs", func() bool {
+		return shardWork(f, one).Stalled
 	})
-	settled(t, "the stuck runs counted overdue", func() bool { return shardWork(f, one).Overdue > 0 })
 
-	// The other tenant's work still runs: its truncate's removal finishes.
-	if err := f.E.Truncate(bounded(t), f.Second.ID, theirs, 0); err != nil {
-		t.Fatalf("truncate the other tenant's file: %v", err)
+	wantOverdue := func(when string) {
+		t.Helper()
+
+		stuck := limits.Concurrency - 1
+		if st := shardWork(f, one); st.Overdue != stuck || st.OverdueRuns != uint64(stuck) {
+			t.Errorf("%s: %d runs overdue and %d counted, want %d of each, one per stuck run",
+				when, st.Overdue, st.OverdueRuns, stuck)
+		}
+
+		if st := shardWork(f, other); st.Stalled || st.Overdue != 0 || st.OverdueRuns != 0 {
+			t.Errorf("%s: the other tenant's figures are %+v, want no stall and no overdue run",
+				when, st)
+		}
 	}
+	wantOverdue("at twice RunTimeout")
+
+	// The other tenant's work still runs: its truncate's removal finishes. The
+	// clock moves only between its runs: moved under a slow one it passes the
+	// run's bound and cuts it short.
+	stuckTruncate(t, f, f.Second.ID, theirs)
 	settled(t, "the other tenant's removal finishes while the first's runs are stuck", func() bool {
-		f.Clock.Advance(removalBackoff)
+		if shardWork(f, other).Running == 0 {
+			f.Clock.Advance(removalBackoff)
+		}
 		return len(healthUnfinished(t, f, f.Second)) == 0
 	})
-	// With a slot free, liveness holds past the watchdog's bound.
-	stepPastWatchdog(t, f)
-	if err := f.Liveness(); err != nil {
-		t.Errorf("liveness fails with a slot of the source free, %v on: %v", watchdogBound, err)
-	}
+	// With a slot free, liveness holds past the watchdog's bound: the clock is
+	// still while the row waits, so only a turn of a late loop brings it back.
+	stepPastWatchdog(f, func() {
+		settled(t, "liveness holds with a slot of the source free", func() bool {
+			return f.Liveness() == nil
+		})
+	})
+	// Each stuck run is counted once, however often the scheduler looks at it.
+	wantOverdue("past the watchdog's bound")
 
 	// The last slot held too, and one more removal due: every slot of a
 	// source with an entry due holds an overdue run.
 	f.BlockNextRun(removalSource, other)
-	again := secondOf(t, f, "again")
-	stuckRemoval(t, f, f.Second.ID, again)
-	settled(t, "the last slot's run dispatched", func() bool { return running(other) == 1 })
-	_, due := f.File("due")
-	stuckRemoval(t, f, f.Share.ID, due)
+	stuckTruncate(t, f, f.Second.ID, again)
+	settled(t, "the last slot's run blocked", func() bool { return f.BlockedRuns() == limits.Concurrency })
+	stuckTruncate(t, f, f.Share.ID, due)
 	settled(t, "the last removal due", func() bool { return shardWork(f, one).Pending > 0 })
 
-	// The same steps as with a slot free: only the held slots differ.
+	// A pass that read the clock before it moves reports its turn at the new
+	// time. The pass that finds the last run overdue finds every slot held too,
+	// and none after it reports. The clock moves in the wait because a pass may
+	// set its timer from the new time.
 	f.Clock.Advance(2 * limits.RunTimeout)
-	stepPastWatchdog(t, f)
+	settled(t, "the last slot's run overdue", func() bool {
+		if shardWork(f, other).Overdue == 1 {
+			return true
+		}
+
+		f.Clock.Advance(stallStep)
+
+		return false
+	})
+	// The same steps as with a slot free: only the held slots differ. The wait
+	// in real time is the assertion: a scheduler that reports a turn here needs
+	// a moment to do it, and a pass with every slot held changes no figure to
+	// wait for. A slow machine can hide that defect but never fail a correct
+	// scheduler. TestEverySlotOverdueFailsLiveness of pkg/workqueue checks the
+	// same with no real time.
+	stepPastWatchdog(f, func() {
+		time.Sleep(20 * time.Millisecond)
+	})
 	loop := "engine.sched." + f.Dir
 	err := f.Liveness()
 	if err == nil || !strings.Contains(err.Error(), loop) && !strings.Contains(err.Error(), removalSource) {
@@ -594,14 +639,11 @@ func TestRFC8B_AStuckRun(t *testing.T) {
 }
 
 // stepPastWatchdog moves the clock past the watchdog's bound in steps below
-// it, waiting after each for a timer to be armed again, the turn the engine's
-// loops show, so a watchdog that only checks a heartbeat's age cannot pass or
-// fail by timing alone.
-func stepPastWatchdog(t *testing.T, f *enginetest.Fixture) {
-	t.Helper()
+// it, and calls after each for the engine's loops to take their turns.
+func stepPastWatchdog(f *enginetest.Fixture, after func()) {
 	for moved := time.Duration(0); moved <= watchdogBound; moved += stallStep {
 		f.Clock.Advance(stallStep)
-		settled(t, "a timer armed again after the clock's step", func() bool { return f.Clock.Pending() > 0 })
+		after()
 	}
 }
 
@@ -687,14 +729,17 @@ func TestRFC8B_RemovalWedgeUndecodableRef(t *testing.T) {
 	})
 
 	// Retried at the cap: an hour of retries on, both items are still held,
-	// neither dropped nor expired. Each step waits for a timer to be armed
-	// again and both items backing off before the next. The retry's own timer
-	// cannot be awaited by its duration, since the scheduler jitters it, and no
-	// figure counts retries.
+	// neither dropped nor expired. Each step of one cap runs both again, and
+	// waits for both to be backing off before the next.
+	backing := func() bool {
+		return shardWork(f, shard).Backoff >= 2
+	}
+	settled(t, "both wedged items backing off", backing)
 	for range wedgeHorizon / removalCap {
+		ran := removalRuns(f)
 		f.Clock.Advance(removalCap)
-		settled(t, "the wedged items backing off again", func() bool {
-			return f.Clock.Pending() > 0 && shardWork(f, shard).Backoff >= 2
+		settled(t, "both wedged items retried within one cap and backing off again", func() bool {
+			return removalRuns(f) >= ran+2 && backing()
 		})
 	}
 	if st := shardWork(f, shard); st.Pending+st.Backoff+st.Running < 2 || st.Dropped != 0 || st.Expired != 0 {
@@ -763,13 +808,28 @@ func countPuts(t *testing.T, r *memory.Wrapper) *atomic.Int64 {
 	return &n
 }
 
-// stuckRemoval writes a small file id of share s and truncates it to zero,
-// posting one removal.
-func stuckRemoval(t *testing.T, f *enginetest.Fixture, s entity.ShareID, id entity.FileID) {
+// removalRuns is how many removal runs the engine has counted, whatever their
+// result.
+func removalRuns(f *enginetest.Fixture) int64 {
+	var n int64
+	for _, runs := range f.E.Stats().RemovalRuns {
+		n += runs
+	}
+
+	return n
+}
+
+// stuckWrite writes the small file id of share s that stuckTruncate truncates.
+func stuckWrite(t *testing.T, f *enginetest.Fixture, s entity.ShareID, id entity.FileID) {
 	t.Helper()
 	if _, err := f.E.Write(bounded(t), s, id, 0, pattern(healthFile, 60), engine.WriteOpts{Done: func() {}}); err != nil {
 		t.Fatalf("write %v: %v", id, err)
 	}
+}
+
+// stuckTruncate truncates file id of share s to zero, posting one removal.
+func stuckTruncate(t *testing.T, f *enginetest.Fixture, s entity.ShareID, id entity.FileID) {
+	t.Helper()
 	if err := f.E.Truncate(bounded(t), s, id, 0); err != nil {
 		t.Fatalf("truncate %v: %v", id, err)
 	}
@@ -838,12 +898,13 @@ func names(conds []engine.Condition) []string {
 }
 
 // healthSettle moves the clock an existence age at a time until the store has
-// committed file h's size.
+// committed file h's size and the engine has seen that commit: the clock moved
+// under it, so until then the node may read as fenced and refuse a write.
 func healthSettle(t *testing.T, f *enginetest.Fixture, h entity.Handle) {
 	t.Helper()
 	settled(t, "the existence commit", func() bool {
 		f.Clock.Advance(enginetest.Settings.ExistenceAge)
-		return f.Committed(h).Size == healthFile
+		return f.Committed(h).Size == healthFile && !healthNamed(f, "node_fenced")
 	})
 }
 

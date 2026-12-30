@@ -358,14 +358,6 @@
   reason: 'RFC 8 section 11.4 drain names its blocker: WaitOffloaded, with one file whose offered reader fails every read and another truncated mid-drain, returns at its deadline naming the failing file and file_offload_failing, never the truncated one. Waits on the fixture composing the syncer with the offload pass (epic 16), and on WaitOffloaded (epic 20), which turns it green.'
   issue: '#6212'
 
-- test: TestRFC8B_AStuckRun
-  message: 'fixture: the engine''s work queue is not built'
-  status: fail
-  fix: planned
-  category: feature
-  reason: 'RFC 8 section 6.1.1 a stuck run, over the engine''s instances: runs of one tenant blocked in its slots raise work_queue_stalled naming the source and tenant within twice RunTimeout, the overdue figure rises, the other tenant''s work runs, and liveness fails once every slot of the source is overdue. The lost-dispatch-wakeup leg is the scheduler''s own single-instance test (epic 13), which no engine row reaches. Waits on the engine running its sources on the work scheduler with its figures, BlockNextRun and the watchdog''s Liveness (epic 14), and on work_queue_stalled (epic 20), which turns it green.'
-  issue: '#6212'
-
 - test: TestRFC8B_JoinWaitsForAPassInAStalledPut
   message: 'fixture: the syncer is not composed'
   status: fail

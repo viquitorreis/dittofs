@@ -116,14 +116,16 @@ func fileKey(f *enginetest.Fixture, id entity.FileID) string {
 }
 
 // settle moves the clock an existence age at a time until the store has
-// committed what file h's pending existence holds: done reports it.
+// committed what file h's pending existence holds, which done reports, and the
+// engine has seen that commit: the clock moved under it, so until then the node
+// may read as fenced and refuse a write.
 func settle(t *testing.T, f *enginetest.Fixture, h entity.Handle, done func(entity.File) bool) {
 	t.Helper()
 
 	eventually(t, "the existence commit", func() bool {
 		f.Clock.Advance(enginetest.Settings.ExistenceAge)
 
-		return done(f.Committed(h))
+		return done(f.Committed(h)) && !nodeFenced(f)
 	})
 }
 
@@ -528,10 +530,8 @@ func (r *refsFault) set(on bool) {
 // §8.1 removal wedge, its truncate half: a file whose refs cannot be read
 // keeps its removal retrying, removal_stalled is raised, another file's
 // removal completes meanwhile, and the stalled one finishes once its refs
-// read again. The half left: the backoff cap's value and the clone-onto half,
-// a clone whose source record does not decode, are owned by this part's
-// burn-down of its known failures, with the fixture change that corrupts one
-// record and reads the condition per file.
+// read again. The backoff cap's value and the clone-onto half, a clone whose
+// source record does not decode, are TestRFC8B_RemovalWedgeUndecodableRef's.
 func TestRFC8B_RemovalWedge(t *testing.T) {
 	f := enginetest.New(t)
 	ctx := t.Context()
