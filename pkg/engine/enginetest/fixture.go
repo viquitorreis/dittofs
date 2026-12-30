@@ -211,6 +211,7 @@ type Fixture struct {
 	handedIn    atomic.Pointer[[]entity.SyncMark] // the marks the last Open was handed
 
 	kv      *failingKV                // the store's kv.KV, failing Updates when a test asks
+	holds   runHolds                  // the removal runs BlockNextRun blocks
 	batches atomic.Pointer[batchHold] // holds every removal batch at its span while set
 	ended   chan struct{}             // one value per removal batch span that ended
 	spansMu sync.Mutex
@@ -1214,6 +1215,7 @@ func (f *Fixture) crash(change func(), opts ...kit.CrashOption) (refused error) 
 	f.crashed.Store(true) // before the crash, so nothing the old engine runs meanwhile reaches the store
 	f.kv.left.Store(-1)
 	f.kv.setting.Store(nil)
+	f.holds.end()
 	err := f.Seam.Crash(opts...)
 	if errors.Is(err, kit.ErrCrashRefused) {
 		refused = err
@@ -1521,7 +1523,7 @@ func (f *Fixture) startOrErr() error {
 		appliedGate: &f.appliedGate,
 		stored:      f.store,
 	}
-	d.Content = fencedContent{Content: d.Content, crashed: f.crashed}
+	d.Content = fencedContent{Content: d.Content, crashed: f.crashed, holds: &f.holds}
 	d.Lifecycle = gatedLifecycle{Lifecycle: d.Lifecycle, startGate: &f.startGate}
 	trace := d.Tracer
 	d.Tracer = func(ctx context.Context, name string, attrs ...slog.Attr) (context.Context, func(error)) {
@@ -1826,10 +1828,12 @@ func (l gatedLifecycle) RaiseAtStart(ctx context.Context, shards []entity.ShardI
 }
 
 // fencedContent is the store's content view, refusing its changes once
-// crashed is set, as fencedExistence's Remove and Clone do.
+// crashed is set, as fencedExistence's Remove and Clone do. Its Resume blocks
+// the runs of holds.
 type fencedContent struct {
 	engine.Content
 	crashed *atomic.Bool
+	holds   *runHolds
 }
 
 func (c fencedContent) Resume(
@@ -1838,6 +1842,10 @@ func (c fencedContent) Resume(
 	file entity.FileID,
 	held entity.JournalVersion,
 ) (bool, error) {
+	// A crashed engine's run leaves the holds to the next process.
+	if !c.crashed.Load() {
+		c.holds.block(share)
+	}
 	if c.crashed.Load() {
 		return false, errCrashed
 	}
