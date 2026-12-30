@@ -364,7 +364,7 @@ func (e *Engine) rerunFile(ctx context.Context, f unappliedFile) bool {
 
 	// What the replay rebuilt is posted as publishOpened posts it.
 	for _, q := range o.removals {
-		q.b.gc.removals.enqueue(q.it)
+		q.post()
 	}
 
 	for _, run := range o.rebuilt {

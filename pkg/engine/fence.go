@@ -150,6 +150,12 @@ type (
 	wholeItem struct{}
 )
 
+// withOwner is ctx marked as retrying owner o's, whose runs may each have a
+// ctx of their own.
+func withOwner(ctx context.Context, o *ownerState) context.Context {
+	return context.WithValue(ctx, retryingOwner{}, o)
+}
+
 // release ends o's failing, if it is, so an owner that stops leaves no
 // failing behind. A retrying owner's loop calls it as it returns, after its
 // last store call, so an owner that stops while failing does not keep an idle
@@ -376,7 +382,7 @@ type fencedContent struct {
 // removal left, and wrote nothing, so it is neither a commit nor a failure.
 // Counted as a commit, the removal loop's retry of a file whose removal ran
 // and whose prune keeps failing would restart the fence's clock and clear the
-// owner every second, on a store that refuses every write. Count it again if
+// owner at every retry, on a store that refuses every write. Count it again if
 // such a Resume is ever seen to write.
 func (c fencedContent) Resume(ctx context.Context, share entity.ShareID, file entity.FileID) (bool, error) {
 	c.f.begin()

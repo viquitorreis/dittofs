@@ -600,11 +600,12 @@ func (g *groupCommit) park(seen uint64, timer <-chan struct{}) {
 	g.mu.Unlock()
 }
 
-// Idle returns once the share's journal's group commit and removal loop both
-// wait with nothing due: no batch in flight, no poke or timer fire the group
-// commit has not looked at, and no removal running or past its backoff. It
-// waits on the loops' parks, never on time, and answers ctx's error when ctx
-// ends first; an ended ctx asks whether they are idle now.
+// Idle returns once the share's journal's group commit, removal loop and
+// removal source all wait with nothing due: no batch in flight, no poke or
+// timer fire the group commit has not looked at, and no removal running or
+// past its backoff. It waits on the loops' parks and the source's runs, never
+// on time, and answers ctx's error when ctx ends first; an ended ctx asks
+// whether they are idle now.
 //
 // decision: the group commit is checked again after the removal loop, since
 // a removal step that ended between the two checks may have noted a file.
@@ -623,7 +624,14 @@ func (e *Engine) Idle(ctx context.Context, s entity.ShareID) error {
 	g, l := b.gc, b.gc.removals
 	for {
 		gp, lp := g.idleOrPark(), l.idleOrPark()
-		if gp == nil && lp == nil {
+
+		// Read after the loop, whose steps post removals to the queue.
+		next, err := g.queue.idleOrNext(ctx)
+		if err != nil {
+			return err
+		}
+
+		if gp == nil && lp == nil && next == nil {
 			if gp = g.idleOrPark(); gp == nil {
 				return nil
 			}
@@ -636,6 +644,7 @@ func (e *Engine) Idle(ctx context.Context, s entity.ShareID) error {
 		select {
 		case <-gp:
 		case <-lp:
+		case <-next:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -1518,7 +1527,7 @@ func (o *ownerState) settle(items []any) bool {
 
 // withRetryingOwner is ctx marked as a new retrying owner's.
 func withRetryingOwner(ctx context.Context) context.Context {
-	return context.WithValue(ctx, retryingOwner{}, &ownerState{})
+	return withOwner(ctx, &ownerState{})
 }
 
 // ownerOf is the retrying owner ctx is marked with, or nil.

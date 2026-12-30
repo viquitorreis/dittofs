@@ -73,6 +73,7 @@ type fileEntry struct {
 	guarded        atomic.Bool     // a removal holds the file's guard: read without mu by a capture
 	guardDone      chan struct{}   // non-nil while a removal or an offload pass holds the guard, closed when it is released
 	removing       *entity.Extent  // the extent of the removal in flight, until its phase 1 ends
+	resuming       chan struct{}   // non-nil while the file's removals run, closed as the run ends
 	// stagedBytes is the bytes Write staged since the file's last offloaded
 	// pass, which offloadDue reads as the file's dirty bytes.
 	//
@@ -102,7 +103,7 @@ type fileEntry struct {
 
 // empty reports the entry holds nothing. The caller holds mu.
 func (fe *fileEntry) empty() bool {
-	return fe.idle() && len(fe.done) == 0
+	return fe.idle() && len(fe.done) == 0 && fe.resuming == nil
 }
 
 // idle reports the entry holds nothing but done clones, which are a memory

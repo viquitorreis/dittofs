@@ -28,6 +28,9 @@ const (
 // Zero is no kind, so a key built without one is told apart.
 const kindOffload uint8 = 1
 
+// kindRemoval is the key kind of the removals of one file (RFC 8 §6.1).
+const kindRemoval uint8 = 2
+
 // The limits of a journal's sources (RFC 8 §6.1).
 const (
 	// queueTotal is the most entries each source holds in one journal's
@@ -98,6 +101,8 @@ type journalQueue struct {
 	pressed atomic.Bool
 	// changed is set by a change of pressure the tick's goroutine has not seen.
 	changed atomic.Bool
+	// removals is what the removal source has to run.
+	removals *removalLists
 
 	// mu guards the fields below. It is held across a re-send and a cancel,
 	// so a share dropped is sent nothing more, and across no Rebuild.
@@ -152,6 +157,7 @@ func newJournalQueue(e *Engine, dir string) *journalQueue {
 		},
 	}
 	q.tick.ctx, q.tick.cancel = context.WithCancel(context.Background())
+	q.removals = newRemovalLists(e, q)
 	q.sched = workqueue.New(e.d.Clock, q.loop)
 
 	total := func(i int) int {
@@ -233,11 +239,25 @@ func workKey(shard entity.ShardID, kind uint8, file [16]byte) workqueue.Key {
 	}
 }
 
+// removalRetryMax is the longest a removal waits between two tries, whatever
+// offload.retry_max is.
+//
+// decision: a failing removal keeps the node fenced once fenceAfter passes with
+// no commit, and on a quiet node only its own next try lifts the fence. A wait
+// up to offload.retry_max would refuse writes for as long after the store
+// healed, and fence a healthy node on one failure. A third of fenceAfter leaves
+// room for two more tries before the fence. It costs a try of each failing
+// removal every ten seconds or less through an outage. An offload.retry_min
+// above it wins, and a fence can then outlast the outage by that wait: wake the
+// removals at a commit instead if one is ever set so high.
+const removalRetryMax = fenceAfter / 3
+
 // retryTenant is what every share is sent to source i as: the offload retry
 // bounds in force, and the weight newJournalQueue's decision gives. Pressure
 // lowers the cap of an offload, which frees room in the journal, and not that
-// of a removal (RFC 8 §6.1). Every shard counts as put-healthy, as no share
-// has a store here to be unhealthy.
+// of a removal (RFC 8 §6.1), which is removalRetryMax when offload.retry_max is
+// longer. Every shard counts as put-healthy, as no share has a store here to be
+// unhealthy.
 func (q *journalQueue) retryTenant(i int) workqueue.Tenant {
 	t := workqueue.Tenant{
 		Weight:     shareWeight,
@@ -253,6 +273,10 @@ func (q *journalQueue) retryTenant(i int) workqueue.Tenant {
 
 	if i == offloadWork && q.pressed.Load() {
 		t.BackoffMax = pressed
+	}
+
+	if i == removalWork {
+		t.BackoffMax = max(t.BackoffMin, min(t.BackoffMax, removalRetryMax))
 	}
 
 	return t
@@ -285,7 +309,9 @@ type addFailure struct {
 // add makes b's share a tenant of each source it is missing from, which runs
 // that source's Rebuild in the caller. It answers the sources that refused
 // the share: the others keep it, so its work there goes on. While another
-// caller adds the share it answers ErrDelay. A dropped share is left out.
+// caller adds the share it answers ErrDelay. A dropped share is left out. Its
+// caller sweeps the removal lists once its adds are done, failed ones
+// included, as each took room from the other shares while its Rebuild ran.
 //
 // decision: a first add runs without mu, as an Apply or a Drop would wait on
 // its Rebuild under it. Only the sends that follow it are ordered by mu, and
@@ -380,6 +406,10 @@ func (q *journalQueue) addTo(i int, shard entity.ShardID, s *queueShare) error {
 
 	s.sent[i] = t
 
+	if i == removalWork {
+		q.removals.admit(shard)
+	}
+
 	return q.resend(i, shard, s)
 }
 
@@ -403,7 +433,7 @@ func (q *journalQueue) send(i int, shard entity.ShardID, t workqueue.Tenant) err
 // resend sends the settings in force to source i, which share s is in, unless
 // they are the last it was sent. It runs no Rebuild. The caller holds mu, so
 // SetTenant must find the tenant: one it does not hold is added and rebuilt in
-// this call, and the offload source's Rebuild waits for mu.
+// this call, and the Rebuild of either source waits for mu.
 func (q *journalQueue) resend(i int, shard entity.ShardID, s *queueShare) error {
 	t := q.retryTenant(i)
 	if t == s.sent[i] {
@@ -478,10 +508,11 @@ func (q *journalQueue) apply() {
 // drop ends the work of b's share: its entries go, its runs' ctxs end, and it
 // is sent nothing more. It waits for no run.
 //
-// decision: the share's handle is closed right after, with a run or an age tick
-// perhaps still in flight. No run touches a handle, and a tick only asks it for
+// decision: Drop waits for the share's removal runs before it closes the
+// handle, as a removal's end may use it. It waits for no offload run, none of
+// which touches a handle, and for no age tick, which only asks the handle for
 // the share's dirty files, a list in memory that a closed handle still answers.
-// Wait for the share's runs before that close once one touches the handle.
+// Wait for those too once one does more.
 func (q *journalQueue) drop(b *binding) {
 	if q == nil {
 		return
@@ -560,9 +591,9 @@ func (q *journalQueue) offer(b *binding, now time.Time, files ...dirtyFile) {
 	}
 }
 
-// post offers one key to source i on behalf of an event, and times the wait
-// for the scheduler's lock. It reports false for a key the scheduler refused,
-// which is not kept: the source finds that work again by itself.
+// post offers one key to source i and times the wait for the scheduler's lock.
+// It reports false for a key the scheduler refused, which it does not keep: the
+// age tick finds an offload's work again, and the removal lists see to theirs.
 func (q *journalQueue) post(i int, key workqueue.Key) bool {
 	start := q.e.d.Clock.Elapsed()
 
@@ -809,13 +840,14 @@ const (
 	whatAgeTick   = "the age tick"
 )
 
-// stop cancels the age tick, stops the scheduler and joins its runs within the
-// bound b. It answers "" once they ended, or names what is still held at the end
-// of b. It does not join a tick under way, which joinTick does. The scheduler's
-// loop stays open while a run or such a tick holds the journal, so liveness
-// fails for as long as either is stuck. It closes once the runs are joined and
-// the tick ended; after a stop that gave up on a run, a later stop joins again
-// and closes it.
+// stop cancels the age tick, closes the removal lists, stops the scheduler,
+// joins its runs within the bound b and ends the removal work left. It answers
+// "" once all of it ended, or names what is still held at the end of b. It does
+// not join a tick under way, which joinTick does. The scheduler's loop stays
+// open while a run or such a tick holds the journal, so liveness fails for as
+// long as either is stuck. It closes once the runs are joined and the tick
+// ended; after a stop that gave up on a run, a later stop joins again and
+// closes it.
 func (q *journalQueue) stop(b *stopBound) string {
 	if q == nil {
 		return ""
@@ -825,6 +857,8 @@ func (q *journalQueue) stop(b *stopBound) string {
 	q.tick.cancel()
 	ticking := q.ticking
 	q.mu.Unlock()
+
+	q.removals.close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -847,6 +881,8 @@ func (q *journalQueue) stop(b *stopBound) string {
 	if err != nil {
 		return whatWorkQueue
 	}
+
+	q.removals.endAll()
 
 	// The dispatcher that reported the loop is gone: once the tick ends, an open
 	// loop would fail liveness for a slow last group commit.
@@ -1050,26 +1086,38 @@ type removalSource struct {
 	q *journalQueue
 }
 
-// Rebuild posts nothing, as the journal's removal loop holds every removal.
+// Rebuild posts one key for each file of the share on the tenant's shard with
+// removals unfinished.
 func (r *removalSource) Rebuild(
-	context.Context,
-	workqueue.TenantID,
-	func(workqueue.Item),
+	ctx context.Context,
+	t workqueue.TenantID,
+	post func(workqueue.Item),
 ) error {
-	return nil
+	b := r.q.bindingOf(shardOf(t))
+	if b == nil {
+		return nil // dropped since, and its tenant cancelled
+	}
+
+	return r.q.removals.rebuild(ctx, b, post)
 }
 
-// Run answers every item Done; none is posted.
+// Run runs the removals of each item's file that phase 1 committed.
 //
-// decision: the journal's removal loop runs every removal, and this source is
-// registered beside it with no work, so no removal runs twice and none is
-// lost. The loop goes once this source rebuilds and runs the removals.
+// decision: a phase 1 to retry, a clone and a release that waits behind one
+// hold what only memory knows, and stay on the journal's removal loop beside
+// this source. The loop goes once the lists carry them too.
 func (r *removalSource) Run(
 	ctx context.Context,
 	batch []workqueue.Item,
 	done func(int, workqueue.Result),
 ) {
-	r.q.runDone(ctx, removalWork, batch, done)
+	r.q.ran(ctx, removalWork, batch)
+
+	for n, it := range batch {
+		done(n, workqueue.Result{
+			Outcome: r.q.removals.run(ctx, it.Key),
+		})
+	}
 }
 
 // runDone answers Done for each item of a batch of source i.
@@ -1079,13 +1127,18 @@ func (q *journalQueue) runDone(
 	batch []workqueue.Item,
 	done func(int, workqueue.Result),
 ) {
-	if f := q.e.work.run.Load(); f != nil {
-		(*f)(ctx, q.sources[i].name, batch)
-	}
+	q.ran(ctx, i, batch)
 
 	for n := range batch {
 		done(n, workqueue.Result{
 			Outcome: workqueue.Done,
 		})
+	}
+}
+
+// ran hands a test the batch a Run of source i took.
+func (q *journalQueue) ran(ctx context.Context, i int, batch []workqueue.Item) {
+	if f := q.e.work.run.Load(); f != nil {
+		(*f)(ctx, q.sources[i].name, batch)
 	}
 }

@@ -527,24 +527,35 @@ func (e *Engine) SetCloneRemovalHook(h cloneRemovalFunc) {
 	e.cloneRemoval = h
 }
 
-// LoopSteps is the count of items the share's journal's removal loop ran.
+// LoopSteps is the count of items the share's journal's removal loop ran and
+// of the runs its removal source made.
 func (e *Engine) LoopSteps(s entity.ShareID) int64 {
 	b, err := e.bindingOf(s)
 	if err != nil {
 		return 0
 	}
-	return b.gc.removals.steps.Load()
+
+	n := b.gc.removals.steps.Load()
+
+	if q := b.gc.queue; q != nil {
+		n += q.removals.steps.Load()
+
+		q.removalsQuiet()
+	}
+
+	return n
 }
 
 // LoopParked reports whether the share's journal's removal loop waits with
-// every queued item's backoff armed on the clock, so one Advance past it runs
-// the first due.
+// every queued item's backoff armed on the clock and its removal source has
+// nothing running or due, so one Advance past a backoff runs the first due.
 func (e *Engine) LoopParked(s entity.ShareID) bool {
 	b, err := e.bindingOf(s)
 	if err != nil {
 		return false
 	}
-	return b.gc.removals.parked.Load()
+
+	return b.gc.removals.parked.Load() && b.gc.queue.removalsQuiet()
 }
 
 // Registrations is the count of f's source and destination registrations.
@@ -718,40 +729,81 @@ func (e *Engine) GuardTaken(f entity.FileID) bool {
 	return fe.guardDone != nil
 }
 
-// RemovalStalled reports whether f has an item removal_stalled on a loop.
+// removalsQuiet reports whether the removal source runs nothing and has
+// nothing due. As idleOrNext, it wakes the dispatcher for what is due.
+func (q *journalQueue) removalsQuiet() bool {
+	if q == nil {
+		return true
+	}
+
+	for _, st := range q.sched.Stats(q.sources[removalWork].id) {
+		if st.Pending > 0 || st.Runs > 0 {
+			if q.removals.steps.Load() > 0 {
+				q.sched.Start()
+			}
+
+			return false
+		}
+	}
+
+	return true
+}
+
+// listed is the count of files with removals listed, and whether f's are
+// removal_stalled.
+func (q *journalQueue) listed(f entity.FileID) (n int, stalled bool) {
+	if q == nil {
+		return 0, false
+	}
+
+	q.removals.mu.Lock()
+	defer q.removals.mu.Unlock()
+
+	for _, list := range q.removals.lists {
+		stalled = stalled || list.f == f && list.stalled
+	}
+
+	return len(q.removals.lists), stalled
+}
+
+// RemovalStalled reports whether f has an item removal_stalled on a loop, or
+// on the removal source's lists.
 func (e *Engine) RemovalStalled(f entity.FileID) bool {
 	e.gcMu.Lock()
 	defer e.gcMu.Unlock()
 	for _, g := range e.gcs {
-		if g.removals.stalledOn(f) {
+		if _, stalled := g.queue.listed(f); stalled || g.removals.stalledOn(f) {
 			return true
 		}
 	}
 	return false
 }
 
-// RemovalsPending is the items on every loop, pending's count: unlike
-// engine_removals_pending, it leaves out the running item and the held ones.
+// RemovalsPending is the items on every loop, pending's count, and the files
+// with removals listed: unlike engine_removals_pending, it leaves out the
+// loop's running item and the held ones.
 func (e *Engine) RemovalsPending() int {
 	e.gcMu.Lock()
 	defer e.gcMu.Unlock()
 	n := 0
 	for _, g := range e.gcs {
 		k, _ := g.removals.pending()
-		n += k
+		files, _ := g.queue.listed(entity.FileID{})
+		n += k + files
 	}
 	return n
 }
 
-// StopRemovalLoops ends every journal's removal loop, as Close's stop of
-// the work queue does before its last group commit, and leaves the group
-// commits running.
+// StopRemovalLoops ends every journal's work queue and removal loop, as
+// Close does before its last group commit, and leaves the group commits
+// running.
 func (e *Engine) StopRemovalLoops() {
 	e.gcMu.Lock()
 	gs := slices.Collect(maps.Values(e.gcs))
 	e.gcMu.Unlock()
 
 	for _, g := range gs {
+		g.queue.stop(nil)
 		g.removals.halt(nil)
 	}
 }
@@ -778,9 +830,9 @@ func (e *Engine) StageGrow(s entity.ShareID, f entity.FileID, size int64) error 
 // only tests call them, so they live here rather than in the engine.
 
 // HoldRemovalLoop builds j's group commit and removal loop as the first Start
-// would, and runs the group commit but not the loop, so what Start posts to
-// the loop stays on it, counted by RemovalsPending. The function returned
-// starts the loop, once.
+// would, and runs the group commit but not the loop nor the work scheduler,
+// so what Start posts to either stays there, counted by RemovalsPending. The
+// function returned starts both, once.
 //
 // It copies how groupCommitFor assembles a group commit, so the two must
 // change together: a field groupCommitFor sets that this does not leaves the
@@ -801,6 +853,7 @@ func (e *Engine) HoldRemovalLoop(j Journal) (run func()) {
 	g.ctx, g.cancel = context.WithCancel(withRetryingOwner(context.Background()))
 	g.removals = newRemovalLoop(e)
 	g.queue = newJournalQueue(e, "held")
+	g.queue.claimed = true // Start leaves the scheduler to run
 
 	if e.gcs == nil {
 		e.gcs = map[Journal]*groupCommit{}
@@ -815,6 +868,8 @@ func (e *Engine) HoldRemovalLoop(j Journal) (run func()) {
 	return func() {
 		once.Do(func() {
 			go g.removals.run()
+
+			g.queue.sched.Start()
 		})
 	}
 }
@@ -1001,6 +1056,16 @@ func (e *Engine) DropShare(ctx context.Context, j Journal, s entity.ShareID) err
 	g := e.groupCommitFor(j, marks{})
 
 	g.removals.dropShare(s)
+
+	if b := e.table()[s]; b != nil {
+		g.queue.drop(b)
+
+		if err := g.queue.joinRemovals(ctx, b); err != nil {
+			return err
+		}
+
+		g.queue.dropRemovals(b)
+	}
 
 	_, err := g.takeDue(ctx, s)
 

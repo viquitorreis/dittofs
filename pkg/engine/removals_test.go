@@ -90,7 +90,7 @@ func (u *unit) idleUntil(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("not within a minute of the clock: %s", what)
 }
 
-// A truncate's removal runs its phase 2 on its journal's loop and is pruned
+// A truncate's removal runs its phase 2 from the queue and is pruned
 // at its own version, leaving no removal of the file unfinished.
 func TestARemovalRunsItsPhase2AndIsPruned(t *testing.T) {
 	x := newResuming()
@@ -104,6 +104,7 @@ func TestARemovalRunsItsPhase2AndIsPruned(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.until(t, "the removal is pruned", func() bool { return u.unpruned(t, f) == 0 })
+	u.idle(t) // the run forgets the file after its prune
 	if n := u.e.RemovalsPending(); n != 0 {
 		t.Errorf("%d removals still pending on the loop", n)
 	}
@@ -155,19 +156,19 @@ func TestAFailingRemovalWedgesNoOther(t *testing.T) {
 // A clock that passes a failed removal's backoff while the loop arms its
 // timer runs the removal again, rather than leaving it a whole backoff late.
 func TestAClockPastTheBackoffWhileTheLoopArmsRunsTheRemoval(t *testing.T) {
-	x := newResuming()
-	u := newUnit(t, func(d *engine.Deps) { x.Content = d.Content; d.Content = x })
+	x := &conflictingRemove{}
+	u := newUnit(t, onRemove(x.remove))
 	f := u.create(t, "f")
 	u.write(t, f, 0, fill(16, 'a'))
 	if err := u.e.CommitExistence(t.Context(), u.share.ID, f); err != nil {
 		t.Fatal(err)
 	}
-	x.mu.Lock()
-	x.failing[f] = true
-	x.mu.Unlock()
 
-	// The first arm after f's phase 2 fails moves the clock past its backoff
-	// before the timer is armed, as a test's Advance racing the loop can.
+	x.on.Store(true)
+
+	// The first arm after the loop's retry of f's phase 1 fails moves the clock
+	// past its backoff before the timer is armed, as a test's Advance racing
+	// the loop can.
 	before := u.e.LoopSteps(u.share.ID)
 	var moved atomic.Bool
 	u.e.OnRemovalArm(func() {
@@ -176,18 +177,21 @@ func TestAClockPastTheBackoffWhileTheLoopArmsRunsTheRemoval(t *testing.T) {
 		}
 	})
 
-	if err := u.e.Truncate(t.Context(), u.share.ID, f, 4); err != nil {
-		t.Fatal(err)
+	var d *vfserr.Delay
+
+	err := u.e.Truncate(t.Context(), u.share.ID, f, 4)
+	if !errors.As(err, &d) || d.Cause != vfserr.DelayConflict {
+		t.Fatalf("a truncate whose phase 1 conflicts: %v, want ErrDelay(DelayConflict)", err)
 	}
 	eventually(t, "the clock moved between the loop's read and its arm", moved.Load)
 	// The clock never moves again, so the bound is the assertion.
-	eventually(t, "f's phase 2 run again without another advance", func() bool {
+	eventually(t, "f's phase 1 run again without another advance", func() bool {
 		return u.e.LoopSteps(u.share.ID) >= before+2
 	})
 }
 
 // A phase 2 whose store never answers is cut at the conflict bound, so the
-// loop moves on: another file's removal is pruned meanwhile.
+// queue moves on: another file's removal is pruned meanwhile.
 func TestAStalledPhase2HoldsNoOther(t *testing.T) {
 	x := newResuming()
 	var f entity.FileID
@@ -338,7 +342,7 @@ func TestARefusedPhase1EndsAndReleasesTheGuard(t *testing.T) {
 		t.Fatal("a refused phase 1 answered nil")
 	}
 	if u.e.GuardHeld(f) || len(u.e.Pending(f)) != 0 || u.e.RemovalsPending() != 0 {
-		t.Fatalf("after the refusal: guard %v, pending %+v, loop items %d; want none",
+		t.Fatalf("after the refusal: guard %v, pending %+v, queued items %d; want none",
 			u.e.GuardHeld(f), u.e.Pending(f), u.e.RemovalsPending())
 	}
 	on.Store(false)
@@ -513,7 +517,7 @@ func TestATerminalRemovalCommitsALossBelowItBeforeItsSettle(t *testing.T) {
 }
 
 // An existence commit that fails after a terminal failure is retried by the
-// loop with the guard held, and the marker stays unsettled until it commits.
+// queue with the guard held, and the marker stays unsettled until it commits.
 func TestATerminalRemovalsFailedCommitIsRetried(t *testing.T) {
 	x := &endingStore{}
 	u := newUnit(t, onRemove(refused), onCommit(x.commit))

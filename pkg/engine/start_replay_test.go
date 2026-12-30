@@ -247,7 +247,7 @@ type rig struct {
 	db      kv.KV         // the store's kv.KV, to read the keys a file left
 	content *startContent // the content view the engine calls, recording its removals
 	gate    *batchLog     // counts the removal batches the engine's loop ran
-	run     func()        // starts the removal loop, held until then
+	run     func()        // starts the removal queue, held until then
 
 	// jh is a handle on share one's tag, writing the journal as the crashed
 	// process did.
@@ -461,9 +461,9 @@ func (r *rig) restart(t *testing.T) {
 	r.hold(t, e)
 }
 
-// hold builds e's group commit and removal loop for the journal and runs only
-// the group commit, so the items Start posts wait on the loop, counted, until
-// the test calls run. Whatever the test did, the loop starts before e's group
+// hold builds e's group commit and removal queue for the journal and runs only
+// the group commit, so the items Start posts wait in the queue, counted, until
+// the test calls run. Whatever the test did, the queue starts before e's group
 // commits are closed.
 func (r *rig) hold(t *testing.T, e *engine.Engine) {
 	t.Helper()

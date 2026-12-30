@@ -95,9 +95,9 @@ func TestIdleReturnsOnlyWhenNoBatchIsDue(t *testing.T) {
 	}
 }
 
-// Idle does not report the share idle while its removal loop has not parked,
-// as when the loop is held with a removal posted or runs a removal's step, and
-// returns once the loop ran the removal and parked.
+// Idle does not report the share idle while its removal queue has not parked,
+// as when the queue is held with a removal posted or runs a removal's step, and
+// returns once the queue ran the removal and parked.
 func TestIdleWaitsForTheRemovalLoop(t *testing.T) {
 	r := newRig(t)
 	h, f := r.newFile(t, "a")
@@ -114,7 +114,7 @@ func TestIdleWaitsForTheRemovalLoop(t *testing.T) {
 	cancel()
 
 	if err := r.e.Idle(now, r.one.ID); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Idle with the removal loop held: %v, want context.Canceled", err)
+		t.Fatalf("Idle with the removal queue held: %v, want context.Canceled", err)
 	}
 
 	entered, release := r.content.holdPrunes(t)
@@ -128,7 +128,7 @@ func TestIdleWaitsForTheRemovalLoop(t *testing.T) {
 	release()
 
 	if err := r.e.Idle(t.Context(), r.one.ID); err != nil {
-		t.Fatalf("Idle once the removal loop runs: %v, want nil", err)
+		t.Fatalf("Idle once the removal queue runs: %v, want nil", err)
 	}
 
 	if p := r.content.prunedAt(f); !slices.Equal(p, []entity.JournalVersion{jver(v2)}) {
