@@ -910,7 +910,9 @@ func (e *Engine) LifecycleMutexFree() bool {
 
 // CloseGroupCommits stops every journal's group commit and its work queue
 // and joins their goroutines, without the rest of Close: a batch in flight
-// has its context cancelled, and no batch starts after it.
+// has its context cancelled, and no batch starts after it. As in Close, the
+// goroutines of the clones end between the two: one whose caller left still
+// uses its journal's queue.
 func (e *Engine) CloseGroupCommits() {
 	e.gcMu.Lock()
 	e.gcsClosed = true
@@ -919,6 +921,12 @@ func (e *Engine) CloseGroupCommits() {
 
 	for _, g := range gs {
 		g.queue.stop(nil)
+	}
+
+	e.cloning.shut()
+	_ = e.cloning.wait(context.Background(), nil)
+
+	for _, g := range gs {
 		g.queue.joinTick(nil)
 		g.halt(nil)
 

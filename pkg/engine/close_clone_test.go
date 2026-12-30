@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cubbit/dittofs/pkg/engine"
@@ -228,5 +229,58 @@ func TestACloneCutBeforeItsJournalStepAnswersClosed(t *testing.T) {
 
 	if err := returned(t, "the clone", answer); !errors.Is(err, vfserr.ErrUnavailable) {
 		t.Errorf("the clone answered %v, want the engine closed", err)
+	}
+}
+
+// A Clone call Close overtakes at the end of its step 1 starts no goroutine:
+// Close has joined the clones and closed the journal, so nothing would wait
+// for one. The clone ends as one Close cuts does, its registrations gone.
+func TestACloneCloseOvertakesTakesNoJournalStep(t *testing.T) {
+	u, h := newHookedUnit(t)
+	src, dst := u.truncatable(t, "src"), u.truncatable(t, "dst")
+
+	reserved, held := make(chan struct{}), make(chan struct{})
+	reserve := sync.OnceFunc(func() {
+		close(reserved)
+	})
+	release := sync.OnceFunc(func() {
+		close(held)
+	})
+	t.Cleanup(release)
+
+	h.reserved.set(func() {
+		reserve()
+		<-held
+	})
+
+	var stepped atomic.Bool
+
+	h.cloneTarget.set(func() {
+		stepped.Store(true)
+	})
+
+	answer := u.startClone(context.Background(), src, dst, vfserr.Extent{Len: 16})
+
+	within(t, "the clone at the end of its step 1", reserved)
+
+	if err := u.e.Close(t.Context()); err != nil {
+		t.Fatalf("Close = %v, want nil", err)
+	}
+
+	release()
+
+	if err := returned(t, "the clone", answer); !unavailable(err) {
+		t.Errorf("the clone answered %v, want the engine closed", err)
+	}
+
+	if stepped.Load() {
+		t.Error("the clone took its journal step after Close returned")
+	}
+
+	s, _ := u.e.Registrations(src)
+	_, d := u.e.Registrations(dst)
+
+	if s != 0 || d != 0 {
+		t.Errorf("the clone left %d source and %d destination registrations, want none", s, d)
 	}
 }

@@ -30,6 +30,7 @@ type hookedHandle struct {
 	sync        filesHook // run inside Sync, before the journal's, once set
 	synced      filesHook // run inside Sync, after the journal's, once set
 	written     armed     // run inside WriteAt, after the journal's, once set
+	reserved    armed     // run inside Reserve, after the journal's, once set
 }
 
 func (h *hookedHandle) Truncate(ctx context.Context, id journal.FileID, size int64) (journal.Version, error) {
@@ -57,6 +58,13 @@ func (h *hookedHandle) WriteAt(ctx context.Context, id journal.FileID, off int64
 	v, err := h.Handle.WriteAt(ctx, id, off, p, mtime)
 	h.written.run()
 	return v, err
+}
+
+func (h *hookedHandle) Reserve(n int64, records int) (engine.Reservation, error) {
+	res, err := h.Handle.Reserve(n, records)
+	h.reserved.run()
+
+	return res, err
 }
 
 func (h *hookedHandle) Settle(id journal.FileID, v journal.Version) {

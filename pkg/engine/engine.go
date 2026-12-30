@@ -99,7 +99,9 @@ type Engine struct {
 	closing     *closeRun     // the Close running, or the last one
 	ended       chan struct{} // closed, and replaced, each time a lifecycle call ends
 	opened      atomic.Uint64 // the bindings made so far, which Close undoes in reverse
-	cloning     sync.WaitGroup
+	// cloning holds the goroutine of every clone, which Close shuts and joins:
+	// a gate for the reason filling is one.
+	cloning gate
 
 	// doneMu is held for a change of done only, never with an entry's lock
 	// held, nor taken while it is held.

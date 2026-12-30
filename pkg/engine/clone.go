@@ -391,10 +391,15 @@ func (e *Engine) Clone(ctx context.Context, srcShare entity.ShareID, src entity.
 	}
 
 	c.preparing.Store(false) // a retry joins it from here
-	e.cloning.Add(1)
+
+	if !e.cloning.enter() { // Close joined the clones since the call entered: nothing changed
+		e.endClone(c, errClosed)
+
+		return errClosed
+	}
 
 	go func() {
-		defer e.cloning.Done()
+		defer e.cloning.leave()
 
 		e.runClone(c)
 	}()

@@ -111,8 +111,9 @@ func (b *stopBound) join(done <-chan struct{}, what string) bool {
 // journals, it answers that one's result, an error of a close included.
 //
 // Close runs after the filesystem service has stopped (RFC 8 §2.5), so no
-// content call is in flight when it begins; one that draws a version or
-// admits a clone at that moment is outside its contract.
+// content call is in flight when it begins; one that draws a version at that
+// moment is outside its contract. A Clone call still in its step 1 once the
+// clones are joined starts none, and answers that the engine is closed.
 //
 // decision: Close calls no Done for a write it leaves uncommitted (a file a
 // removal guards, the pending existence of a read-only journal): the
@@ -322,7 +323,7 @@ func (e *Engine) stopRetries(b *stopBound) error {
 // left it then ends, the capacity refusals' share passes, which it cancels and
 // joins so none syncs a share's files after the last group commit, the
 // goroutines of the clones admitted before Close (RFC 8 §2.5 step 2), and the
-// fills of fetched bytes still in flight, which it refuses from then on. A
+// fills of fetched bytes still in flight, both refused from then on. A
 // clone whose phase 1 was cut short stays in its file's entry for the next
 // start to rebuild.
 func (e *Engine) stopWork(b *stopBound) error {
@@ -340,10 +341,12 @@ func (e *Engine) stopWork(b *stopBound) error {
 		return err
 	}
 
+	e.cloning.shut()
+
 	cloned := make(chan struct{})
 
 	go func() {
-		e.cloning.Wait()
+		_ = e.cloning.wait(context.Background(), nil) // a nil stop ends only when the clones have
 		close(cloned)
 	}()
 
