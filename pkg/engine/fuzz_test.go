@@ -1507,7 +1507,13 @@ func engineCrashHoldingRemovals(env *fuzz.Env, w *engineWorld, _ fuzz.Args) fuzz
 func (w *engineWorld) unfinished(ctx context.Context) (int, error) {
 	n := 0
 
-	for _, err := range w.fix.FS.Store.Content().UnfinishedRemovals(ctx, w.fix.Share.ID, 0) {
+	for _, err := range w.fix.FS.Store.Content().UnfinishedRemovals(
+		ctx,
+		w.fix.Share.ID,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			return n, err
 		}

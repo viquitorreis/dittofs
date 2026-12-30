@@ -221,7 +221,18 @@ type Content interface {
 		held entity.JournalVersion,
 	) (advanced bool, err error)
 	PruneRemovals(ctx context.Context, share entity.ShareID, file entity.FileID, atOrBelow entity.JournalVersion) error
-	UnfinishedRemovals(ctx context.Context, share entity.ShareID, shard uint64) iter.Seq2[entity.UnfinishedRemoval, error]
+	// UnfinishedRemovals lists the shard's removals not yet pruned, after the
+	// entry of file at version after; a zero file is the start. An error with
+	// a file is that entry's own, and entity.ErrRemovalKeyUnread an entry
+	// whose file is unknown: the listing goes on past both. Any other error
+	// ends it.
+	UnfinishedRemovals(
+		ctx context.Context,
+		share entity.ShareID,
+		shard uint64,
+		file entity.FileID,
+		after entity.JournalVersion,
+	) iter.Seq2[entity.UnfinishedRemoval, error]
 	VersionFloor(ctx context.Context, shares []entity.ShareID) (entity.JournalVersion, error)
 }
 

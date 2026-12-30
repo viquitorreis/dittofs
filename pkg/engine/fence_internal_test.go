@@ -225,6 +225,8 @@ func (c probeContent) UnfinishedRemovals(
 	context.Context,
 	entity.ShareID,
 	uint64,
+	entity.FileID,
+	entity.JournalVersion,
 ) iter.Seq2[metadata.UnfinishedRemoval, error] {
 	return func(yield func(metadata.UnfinishedRemoval, error) bool) {
 		yield(metadata.UnfinishedRemoval{}, c.call())

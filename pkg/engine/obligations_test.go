@@ -674,7 +674,13 @@ func (r *rig) unfinished(t *testing.T, s engine.Share) []entity.FileID {
 
 	var files []entity.FileID
 
-	left := r.fs.Store.Content().UnfinishedRemovals(t.Context(), s.ID, uint64(s.Shard))
+	left := r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		s.ID,
+		uint64(s.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	)
 	for one, err := range left {
 		if err != nil {
 			t.Fatal(err)

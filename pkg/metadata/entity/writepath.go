@@ -121,3 +121,8 @@ var ErrFileHeld = errors.New("metadata: file still held")
 // ErrCloneNotHeld is a Resume that met a clone not done whose source its
 // caller does not hold. The clone's removal is as it was.
 var ErrCloneNotHeld = errors.New("metadata: the file's unfinished clone is not the caller's")
+
+// ErrRemovalKeyUnread is an entry of the unfinished-removal index whose key
+// does not decode: a removal nobody can name the file of. The listing that
+// meets one goes on past it.
+var ErrRemovalKeyUnread = errors.New("metadata: an unfinished removal's index key does not decode")

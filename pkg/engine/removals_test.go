@@ -54,7 +54,14 @@ func (x *resuming) Resume(
 func (u *unit) unpruned(t *testing.T, f entity.FileID) int {
 	t.Helper()
 	n := 0
-	for r, err := range u.fs.Store.Content().UnfinishedRemovals(t.Context(), u.share.ID, uint64(u.share.Shard)) {
+
+	for r, err := range u.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		u.share.ID,
+		uint64(u.share.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}

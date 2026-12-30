@@ -563,6 +563,35 @@ func TestAListingErrorRefusesTheBind(t *testing.T) {
 	}
 }
 
+// An index key that does not decode refuses the start that meets it, and the
+// Bind: its removal may be the clone whose source a start protects, and no
+// file can be named to stall instead.
+func TestABadRemovalKeyRefusesTheStartAndTheBind(t *testing.T) {
+	r := newRig(t)
+	late := r.sibling(t, "late")
+
+	badKey := func(sh engine.Share) []byte {
+		key := removalEntry(sh, entity.FileID{}, entity.JournalVersion{})
+
+		return key[:len(key)-keys.IDLen-6]
+	}
+
+	repair := r.damage(t, badKey(r.one), []byte{})
+
+	if err := r.start(t); !errors.Is(err, entity.ErrRemovalKeyUnread) {
+		t.Errorf("Start = %v, want ErrRemovalKeyUnread", err)
+	}
+
+	repair()
+	r.restart(t)
+	r.begin(t)
+	r.damage(t, badKey(late), []byte{})
+
+	if err := r.e.Bind(t.Context(), late); !errors.Is(err, entity.ErrRemovalKeyUnread) {
+		t.Errorf("Bind = %v, want ErrRemovalKeyUnread", err)
+	}
+}
+
 // damage makes the record at key read value, nil a record that is missing,
 // until repair or the test's end.
 func (r *rig) damage(t *testing.T, key, value []byte) (repair func()) {
@@ -816,6 +845,8 @@ func (r *rig) removalDone(
 		t.Context(),
 		sh.ID,
 		uint64(sh.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
 	) {
 		if err != nil {
 			t.Fatal(err)
@@ -873,6 +904,8 @@ func (r *rig) wantCloneLeft(
 		t.Context(),
 		sh.ID,
 		uint64(sh.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
 	) {
 		if err != nil { // a record the test made unreadable: the clone is another
 			continue
@@ -1450,7 +1483,13 @@ func TestARemovalBeforeItsShareIsATenantRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		left := r.fs.Store.Content().UnfinishedRemovals(context.Background(), s.ID, uint64(s.Shard))
+		left := r.fs.Store.Content().UnfinishedRemovals(
+			context.Background(),
+			s.ID,
+			uint64(s.Shard),
+			entity.FileID{},
+			entity.JournalVersion{},
+		)
 		for one, err := range left {
 			if err != nil {
 				t.Fatal(err)

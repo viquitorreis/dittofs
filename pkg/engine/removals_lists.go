@@ -345,7 +345,13 @@ func (l *removalLists) rebuild(ctx context.Context, b *binding, post func(workqu
 	l.mu.Unlock()
 
 	if !indexed {
-		for u, err := range l.e.d.Content.UnfinishedRemovals(ctx, b.share.ID, uint64(shard)) {
+		for u, err := range l.e.d.Content.UnfinishedRemovals(
+			ctx,
+			b.share.ID,
+			uint64(shard),
+			entity.FileID{},
+			entity.JournalVersion{},
+		) {
 			if err != nil && u.File.IsZero() {
 				return fmt.Errorf(
 					"engine: list the unfinished removals of share %v: %w",

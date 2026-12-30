@@ -374,7 +374,13 @@ func unfinishedOf(t *testing.T, f *enginetest.Fixture) []metadata.UnfinishedRemo
 
 	var out []metadata.UnfinishedRemoval
 
-	for u, err := range f.FS.Store.Content().UnfinishedRemovals(t.Context(), f.Share.ID, 0) {
+	for u, err := range f.FS.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		f.Share.ID,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatalf("UnfinishedRemovals: %v", err)
 		}

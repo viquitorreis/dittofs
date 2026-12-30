@@ -3,9 +3,11 @@ package metadata
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +19,7 @@ import (
 	merrs "github.com/cubbit/dittofs/pkg/metadata/errors"
 	"github.com/cubbit/dittofs/pkg/metadata/kv"
 	"github.com/cubbit/dittofs/pkg/metadata/kv/badgerkv"
+	"github.com/cubbit/dittofs/pkg/metadata/kv/keys"
 )
 
 func truncate(v uint64, size int64) RemoveOp {
@@ -481,7 +484,14 @@ func TestUnfinishedRemovals(t *testing.T) {
 	unfinished := func(shard uint64) []UnfinishedRemoval {
 		t.Helper()
 		var out []UnfinishedRemoval
-		for u, err := range f.s.Content().UnfinishedRemovals(ctx, f.share, shard) {
+
+		for u, err := range f.s.Content().UnfinishedRemovals(
+			ctx,
+			f.share,
+			shard,
+			entity.FileID{},
+			entity.JournalVersion{},
+		) {
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -557,7 +567,13 @@ func TestUnfinishedRemovalsEndsWithItsCaller(t *testing.T) {
 
 	asked := 0
 
-	f.s.Content().UnfinishedRemovals(t.Context(), f.share, 0)(func(UnfinishedRemoval, error) bool {
+	f.s.Content().UnfinishedRemovals(
+		t.Context(),
+		f.share,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	)(func(UnfinishedRemoval, error) bool {
 		asked++
 
 		return false
@@ -620,7 +636,13 @@ func TestUnfinishedRemovalsCarriesTheRecord(t *testing.T) {
 
 	got := map[entity.FileID]entity.Removal{}
 
-	for u, err := range f.s.Content().UnfinishedRemovals(ctx, f.share, 0) {
+	for u, err := range f.s.Content().UnfinishedRemovals(
+		ctx,
+		f.share,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -710,7 +732,13 @@ func TestUnfinishedRemovalsListsPastABadEntry(t *testing.T) {
 
 			var bad []error
 
-			for u, err := range f.s.Content().UnfinishedRemovals(ctx, f.share, 0) {
+			for u, err := range f.s.Content().UnfinishedRemovals(
+				ctx,
+				f.share,
+				0,
+				entity.FileID{},
+				entity.JournalVersion{},
+			) {
 				got = append(got, u)
 				bad = append(bad, err)
 			}
@@ -777,12 +805,18 @@ func TestUnfinishedRemovalsEndsOnAStoreFailure(t *testing.T) {
 
 	var last error
 
-	for u, err := range f.s.Content().UnfinishedRemovals(context.Background(), f.share, 0) {
+	for u, err := range f.s.Content().UnfinishedRemovals(
+		context.Background(),
+		f.share,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		got = append(got, u)
 		last = err
 	}
 
-	if !errors.Is(last, errReadFailed) {
+	if !errors.Is(last, errReadFailed) || errors.Is(last, entity.ErrRemovalKeyUnread) {
 		t.Fatalf("the listing ended with %v, want the store's failure", last)
 	}
 
@@ -1106,5 +1140,144 @@ func TestBatchLoopsStopOnCancelWhenNothingLands(t *testing.T) {
 				t.Fatalf("%s did not return within 10s of its context's cancel, with no batch landing", c.name)
 			}
 		})
+	}
+}
+
+// indexed writes one truncate of each of n files and returns their entries as
+// the listing hands them over, in key order.
+func (f *cfix) indexed(n int) []UnfinishedRemoval {
+	f.t.Helper()
+
+	var all []UnfinishedRemoval
+
+	if err := f.s.kv.Update(context.Background(), func(tx kv.Txn) error {
+		for i := range n {
+			var file entity.FileID
+			binary.BigEndian.PutUint64(file[:], uint64(i+1))
+
+			u := UnfinishedRemoval{File: file, Version: entity.VersionOf(2), Removal: removalAt(2)}
+			u.Removal.Done = true // a prune deletes only a removal that is done
+
+			if err := putRemoval(tx, f.share, file, u.Removal); err != nil {
+				return err
+			}
+
+			all = append(all, u)
+		}
+
+		return nil
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+
+	return all
+}
+
+// A listing given an entry starts right after it, in its first page or a
+// later one, even once that entry is gone; a file at version zero is before
+// that file's own entries. A caller that reads the index in parts would else
+// read the same part for ever, or never see the entries it skipped.
+func TestUnfinishedRemovalsStartsAfterAnEntry(t *testing.T) {
+	f := newContentFix(t, nil)
+	all := f.indexed(600)
+
+	gone := all[300]
+	if err := f.s.Content().PruneRemovals(
+		t.Context(),
+		f.share,
+		gone.File,
+		gone.Version,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	left := slices.Delete(slices.Clone(all), 300, 301)
+
+	for _, c := range []struct {
+		name  string
+		file  entity.FileID
+		after entity.JournalVersion
+		want  []UnfinishedRemoval
+	}{
+		{name: "start", want: left},
+		{name: "first page", file: all[9].File, after: all[9].Version, want: left[10:]},
+		{name: "later page", file: all[500].File, after: all[500].Version, want: left[500:]},
+		{name: "entry gone", file: gone.File, after: gone.Version, want: left[300:]},
+		{name: "before a file", file: all[500].File, want: left[499:]},
+		{name: "last entry", file: all[599].File, after: all[599].Version},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var got []UnfinishedRemoval
+
+			for u, err := range f.s.Content().UnfinishedRemovals(
+				t.Context(),
+				f.share,
+				0,
+				c.file,
+				c.after,
+			) {
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got = append(got, u)
+			}
+
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("%d entries listed, want %d", len(got), len(c.want))
+			}
+		})
+	}
+}
+
+// An index key that does not decode names no file. It is listed as such, and
+// the entries around it, on its page and the next ones, are still listed: a
+// listing that ended there would hide every removal after it.
+func TestUnfinishedRemovalsListsPastABadKey(t *testing.T) {
+	f := newContentFix(t, nil)
+	all := f.indexed(300)
+
+	// The first ten bytes of the hundredth file's ID, so the key sorts right
+	// before that file's entry.
+	key := removalIndexKey(f.share, 0, all[99].File, all[99].Version)
+	key = key[:len(key)-keys.IDLen-6]
+
+	if err := f.s.kv.Update(t.Context(), func(tx kv.Txn) error {
+		return tx.Set(key, nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var good []UnfinishedRemoval
+
+	bad := 0
+
+	for u, err := range f.s.Content().UnfinishedRemovals(
+		t.Context(),
+		f.share,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
+		if err == nil {
+			good = append(good, u)
+
+			continue
+		}
+
+		bad++
+
+		if !errors.Is(err, entity.ErrRemovalKeyUnread) || !u.File.IsZero() || len(good) != 99 {
+			t.Errorf(
+				"after %d entries: file %v, %v; want ErrRemovalKeyUnread with no file after 99",
+				len(good),
+				u.File,
+				err,
+			)
+		}
+	}
+
+	if bad != 1 || !reflect.DeepEqual(good, all) {
+		t.Errorf("%d entries and %d bad keys listed, want %d and 1", len(good), bad, len(all))
 	}
 }

@@ -102,7 +102,13 @@ func TestAnExistenceCommitReachesTheStore(t *testing.T) {
 			if u, _, err := s.Quota(ctx, admin, h, f.Owner); err != nil || u.Bytes != c.bytes {
 				t.Errorf("Quota after the chown: %d bytes used, %v; want %d", u.Bytes, err, c.bytes)
 			}
-			for r, err := range s.Store.Store.Content().UnfinishedRemovals(ctx, f.Share, uint64(s.Store.Share.Shard)) {
+			for r, err := range s.Store.Store.Content().UnfinishedRemovals(
+				ctx,
+				f.Share,
+				uint64(s.Store.Share.Shard),
+				entity.FileID{},
+				entity.JournalVersion{},
+			) {
 				t.Errorf("after the chown: removal %+v not pruned, %v; want none", r, err)
 			}
 		})

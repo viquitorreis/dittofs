@@ -437,7 +437,13 @@ func (e *Engine) holdBackClones(
 func (e *Engine) cloneSources(ctx context.Context, j Journal, s Share, floor journal.Version) (srcs []entity.ShareID, unread bool, err error) {
 	var out []entity.ShareID
 
-	for u, err := range e.d.Content.UnfinishedRemovals(ctx, s.ID, uint64(s.Shard)) {
+	for u, err := range e.d.Content.UnfinishedRemovals(
+		ctx,
+		s.ID,
+		uint64(s.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			return nil, false, listingError(s.ID, u, err)
 		}

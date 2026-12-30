@@ -851,7 +851,13 @@ func healthSettle(t *testing.T, f *enginetest.Fixture, h entity.Handle) {
 func healthUnfinished(t *testing.T, f *enginetest.Fixture, s engine.Share) []metadata.UnfinishedRemoval {
 	t.Helper()
 	var out []metadata.UnfinishedRemoval
-	for u, err := range f.FS.Store.Content().UnfinishedRemovals(t.Context(), s.ID, uint64(s.Shard)) {
+	for u, err := range f.FS.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		s.ID,
+		uint64(s.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatalf("UnfinishedRemovals: %v", err)
 		}

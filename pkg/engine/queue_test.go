@@ -534,7 +534,13 @@ func (r *workRig) wantTruncateDone(t *testing.T, s engine.Share) {
 
 	synctest.Wait()
 
-	for one, err := range r.fs.Store.Content().UnfinishedRemovals(ctx, s.ID, uint64(s.Shard)) {
+	for one, err := range r.fs.Store.Content().UnfinishedRemovals(
+		ctx,
+		s.ID,
+		uint64(s.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}

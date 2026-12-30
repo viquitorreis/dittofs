@@ -59,7 +59,14 @@ func testExistenceVersions(t *testing.T, kvo Opener) {
 	listed := func(f *fs, file entity.File) []metadata.UnfinishedRemoval {
 		f.t.Helper()
 		var out []metadata.UnfinishedRemoval
-		for _, u := range all(f.t, f.s.Content().UnfinishedRemovals(ctx, f.share.ID, uint64(file.Shard))) {
+
+		for _, u := range all(f.t, f.s.Content().UnfinishedRemovals(
+			ctx,
+			f.share.ID,
+			uint64(file.Shard),
+			entity.FileID{},
+			entity.JournalVersion{},
+		)) {
 			if u.File == file.ID {
 				out = append(out, u)
 			}

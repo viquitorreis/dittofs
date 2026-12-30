@@ -123,7 +123,13 @@ func noGet(t *testing.T, gets <-chan remote.Name, what string) {
 // from the store, below which every batch has committed.
 func cloneCursor(t *testing.T, f *enginetest.Fixture, id entity.FileID) int64 {
 	t.Helper()
-	for u, err := range f.FS.Store.Content().UnfinishedRemovals(t.Context(), f.Share.ID, uint64(f.Share.Shard)) {
+	for u, err := range f.FS.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		f.Share.ID,
+		uint64(f.Share.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatalf("read the unfinished removals: %v", err)
 		}

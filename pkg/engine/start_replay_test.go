@@ -709,7 +709,13 @@ func (r *rig) wantRemovals(t *testing.T, f entity.File, want []metadata.Unfinish
 
 	var got []metadata.UnfinishedRemoval
 
-	for u, err := range r.fs.Store.Content().UnfinishedRemovals(t.Context(), r.one.ID, f.Shard) {
+	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		r.one.ID,
+		f.Shard,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}

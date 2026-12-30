@@ -76,22 +76,35 @@ func removalKeys(share entity.ShareID, file entity.FileID, m entity.Removal) [][
 // size, in pages, each with its record read in the page's own snapshot.
 // Recovery resumes phase 2 of each not done and the prune of each done.
 //
+// The listing is in key order and starts after the entry of file at version
+// after, whether or not that entry is still there: a zero version is before
+// the file's first entry, and a zero file is the start of the shard.
+//
 // An entry whose record is missing or does not decode is listed with its
 // error, its File and Version set, and the listing goes on, so one file's bad
 // record hides no other file's removals (the prune deletes a record and its
-// entry in one transaction, so none is expected). Any other error names no
-// file and ends the listing.
+// entry in one transaction, so none is expected). A key that does not decode
+// is listed as entity.ErrRemovalKeyUnread, with no file, and the listing goes
+// on past it too. Any other error names no file and ends the listing.
 func (c Content) UnfinishedRemovals(
 	ctx context.Context,
 	share entity.ShareID,
 	shard uint64,
+	file entity.FileID,
+	after entity.JournalVersion,
 ) iter.Seq2[UnfinishedRemoval, error] {
 	prefix := keys.Uint64(shareKey(share, keys.SRr), shard)
+
+	var start []byte
+	if file != (entity.FileID{}) {
+		start = removalIndexKey(share, shard, file, after)
+	}
+
 	listing := pages(
 		ctx,
 		c.s.kv,
 		prefix,
-		nil,
+		start,
 		func(r kv.Reader, row kv.KeyValue) (removalEntry, error) {
 			return readRemovalEntry(r, share, row.Key[len(prefix):])
 		},
@@ -120,12 +133,12 @@ type removalEntry struct {
 }
 
 // readRemovalEntry is the entry whose index key ends in suffix. Its error is
-// one that ends the listing: a key that does not decode names no file to
-// blame, and a store that fails a read says nothing of the record.
+// one that ends the listing: a store that fails a read says nothing of the
+// record.
 func readRemovalEntry(r kv.Reader, share entity.ShareID, suffix []byte) (removalEntry, error) {
 	file, v, err := readRemovalIndexEntry(suffix)
 	if err != nil {
-		return removalEntry{}, err
+		return removalEntry{bad: fmt.Errorf("%w: %w", entity.ErrRemovalKeyUnread, err)}, nil
 	}
 
 	e := removalEntry{

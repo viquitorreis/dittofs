@@ -80,7 +80,13 @@ func (e *Engine) collectRemovals(ctx context.Context, o *opened) error {
 func (e *Engine) collectShard(ctx context.Context, o *opened, b *binding) error {
 	var file []entity.UnfinishedRemoval
 
-	for u, err := range e.d.Content.UnfinishedRemovals(ctx, b.share.ID, uint64(b.share.Shard)) {
+	for u, err := range e.d.Content.UnfinishedRemovals(
+		ctx,
+		b.share.ID,
+		uint64(b.share.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			return listingError(b.share.ID, u, err)
 		}

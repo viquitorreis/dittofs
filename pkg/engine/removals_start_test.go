@@ -127,6 +127,8 @@ func (c *startContent) UnfinishedRemovals(
 	ctx context.Context,
 	share entity.ShareID,
 	shard uint64,
+	file entity.FileID,
+	after entity.JournalVersion,
 ) iter.Seq2[metadata.UnfinishedRemoval, error] {
 	c.mu.Lock()
 	c.listed = append(c.listed, share)
@@ -139,7 +141,7 @@ func (c *startContent) UnfinishedRemovals(
 		}
 	}
 
-	return c.Content.UnfinishedRemovals(ctx, share, shard)
+	return c.Content.UnfinishedRemovals(ctx, share, shard, file, after)
 }
 
 func (c *startContent) Resume(
@@ -463,7 +465,13 @@ func (r *rig) listed(t *testing.T) []metadata.UnfinishedRemoval {
 
 	var out []metadata.UnfinishedRemoval
 
-	for u, err := range r.fs.Store.Content().UnfinishedRemovals(t.Context(), r.one.ID, uint64(r.one.Shard)) {
+	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		r.one.ID,
+		uint64(r.one.Shard),
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -692,7 +700,13 @@ func (r *rig) cursorsOf(t *testing.T) []int64 {
 
 	var out []int64
 
-	for u, err := range r.fs.Store.Content().UnfinishedRemovals(t.Context(), r.one.ID, 0) {
+	for u, err := range r.fs.Store.Content().UnfinishedRemovals(
+		t.Context(),
+		r.one.ID,
+		0,
+		entity.FileID{},
+		entity.JournalVersion{},
+	) {
 		if err != nil {
 			t.Fatal(err)
 		}
