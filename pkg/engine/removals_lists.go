@@ -72,7 +72,7 @@ type removalLists struct {
 	runs  [runResults]atomic.Int64
 	steps atomic.Int64
 
-	mu    sync.Mutex
+	mu    timedMutex // area work_queue
 	lists map[workqueue.Key]*removalList
 	// indexed is the shards whose unfinished removals start already listed.
 	indexed map[entity.ShardID]bool
@@ -102,6 +102,7 @@ func newRemovalLists(e *Engine, q *journalQueue) *removalLists {
 		owner:    owner,
 		ctx:      ctx,
 		cancel:   cancel,
+		mu:       timedMutex{clock: e.d.Clock, waits: &e.queueWaits},
 		lists:    map[workqueue.Key]*removalList{},
 		indexed:  map[entity.ShardID]bool{},
 		admitted: map[entity.ShardID]bool{},

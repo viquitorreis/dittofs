@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cubbit/dittofs/pkg/engine"
 	"github.com/cubbit/dittofs/pkg/metadata"
@@ -346,4 +348,41 @@ func TestARebuiltCloneIsCountedUntilItIsDone(t *testing.T) {
 	m.until(t, "the room given back", func() bool {
 		return m.e.SlotsInUse() == 0
 	})
+}
+
+// A wait for the lock of a journal's removal lists is recorded in the
+// work_queue series, timed by the clock, beside the series' posts.
+func TestAWaitForTheRemovalListsLockIsRecorded(t *testing.T) {
+	const held = 3 * time.Second
+
+	u := newUnit(t)
+	f := u.truncatable(t, "f")
+	u.idle(t)
+
+	before := u.e.Stats().WorkQueueLockWaits
+
+	release := sync.OnceFunc(u.e.HoldRemovalLists())
+	defer release()
+
+	truncated := make(chan error, 1)
+
+	go func() {
+		truncated <- u.e.Truncate(t.Context(), u.share.ID, f, 4)
+	}()
+
+	eventually(t, "the truncate waits for the lists' lock", func() bool {
+		return u.e.RemovalListsWaiting() == 1
+	})
+	u.clock.Advance(held)
+	release()
+
+	if err := returned(t, "the truncate", truncated); err != nil {
+		t.Fatal(err)
+	}
+
+	after := u.e.Stats().WorkQueueLockWaits
+	if after.Count <= before.Count || after.Total < before.Total+held {
+		t.Errorf("work_queue waits: %d totalling %v, then %d totalling %v; want one more of %v",
+			before.Count, before.Total, after.Count, after.Total, held)
+	}
 }

@@ -156,7 +156,8 @@ type Stats struct {
 	LedgerMismatches int64
 	// ShareTableLockWaits is engine_lock_wait_seconds{area="share_table"}, and
 	// WorkQueueLockWaits engine_lock_wait_seconds{area="work_queue"}, beside
-	// FileStateLockWaits; the work queue's counts every post, waited or not.
+	// FileStateLockWaits; the work queue's counts every post, waited or not,
+	// and the waits for the lock of a journal's removal lists.
 	ShareTableLockWaits Series
 	WorkQueueLockWaits  Series
 }

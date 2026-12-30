@@ -296,20 +296,14 @@ func (fs *files) unlock(f entity.FileID, fe *fileEntry) {
 
 // lock takes fe's lock, recording any wait for it in the file_state series.
 func (fs *files) lock(fe *fileEntry) {
-	if fe.mu.TryLock() {
-		return
-	}
-	start := fs.clock.Elapsed()
-	fs.waits.waiting.Add(1)
-	fe.mu.Lock()
-	fs.waits.waiting.Add(-1)
-	fs.waits.record(fs.clock.Elapsed() - start)
+	fs.waits.lock(&fe.mu, fs.clock)
 }
 
 // lockWaits is one area's engine_lock_wait_seconds series: the waits for its
 // locks, counted and summed. A file's lock taken without waiting records
 // nothing, so that area counts contended takes; the work queue's lock is the
-// scheduler's own, so that area counts every post, waited or not.
+// scheduler's own, so that area counts every post, waited or not, beside the
+// contended takes of the removal lists' lock.
 //
 // ponytail: a count and a sum, not RFC 8 §14's histogram, so a scrape gives
 // the mean contended wait but no tail. Add the buckets when the engine's
@@ -320,9 +314,40 @@ type lockWaits struct {
 	waiting atomic.Int64 // callers waiting now
 }
 
+// lock takes mu, recording any wait for it by clock.
+func (w *lockWaits) lock(mu *sync.Mutex, clock Clock) {
+	if mu.TryLock() {
+		return
+	}
+	start := clock.Elapsed()
+
+	w.waiting.Add(1)
+	mu.Lock()
+	w.waiting.Add(-1)
+	w.record(clock.Elapsed() - start)
+}
+
+// record counts one wait of d.
 func (w *lockWaits) record(d time.Duration) {
 	w.count.Add(1)
 	w.total.Add(int64(d))
+}
+
+// series is the waits so far, as Stats answers them.
+func (w *lockWaits) series() Series {
+	return Series{Count: w.count.Load(), Total: time.Duration(w.total.Load())}
+}
+
+// timedMutex is a mutex whose waits are recorded in its area's series.
+type timedMutex struct {
+	sync.Mutex
+	clock Clock
+	waits *lockWaits
+}
+
+// Lock takes m, recording any wait for it.
+func (m *timedMutex) Lock() {
+	m.waits.lock(&m.Mutex, m.clock)
 }
 
 // oldestWrite is the time of the oldest pending write that was not dropped, or
