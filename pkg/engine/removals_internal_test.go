@@ -763,8 +763,8 @@ func TestARunIsNamedAfterTheOldestRemovalNotDone(t *testing.T) {
 	}
 }
 
-// The age of what a full queue made the engine forget is that of the oldest
-// removal, not of the first one forgotten.
+// The age of what a share's full room made the engine forget is that of the
+// oldest removal, not of the first one forgotten.
 func TestTheOldestOfTheLostIsTheFirstSeen(t *testing.T) {
 	q, b, clock, _ := newOwed(t)
 	old := clock.Now()

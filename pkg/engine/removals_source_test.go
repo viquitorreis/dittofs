@@ -1041,7 +1041,7 @@ func TestAChangeBehindALeftCloneDoesNotFenceTheNode(t *testing.T) {
 }
 
 // The reason a stalled truncate gives is its latest failure's: once the store no
-// longer refuses it for a clone, its stall no longer waits for a restart.
+// longer refuses it for a clone, its stall no longer names the clone.
 func TestAStalledTruncateSaysWhatItsLastRunWaitedOn(t *testing.T) {
 	var behind atomic.Bool
 

@@ -268,8 +268,8 @@ func TestADropFreesTheGuardOfATruncateBetweenTwoRetries(t *testing.T) {
 }
 
 // Close with every kind of removal work listed, one running, the others in
-// their backoff and one refused by a full queue, ends each once and leaves no
-// goroutine behind, which the unit checks as the test ends.
+// their backoff and one refused by a share's full room, ends each once and
+// leaves no goroutine behind, which the unit checks as the test ends.
 func TestACloseWithEveryKindOfRemovalWorkLeavesNothingBehind(t *testing.T) {
 	x := newResumeLog()
 	u := limitedUnit(t, 5, onResume(x.resume))

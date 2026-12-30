@@ -622,9 +622,9 @@ type settling struct {
 // A part left out is no progress, so it never hides a failure: it waits for
 // the retry, uncounted.
 //
-// The post here marks the key while it runs, so the file keeps its place in a
-// full queue; the one in after is for a tenant past its room, which loses the
-// mark with the key.
+// The post here marks the key while it runs, so the file keeps its place when
+// its share's room is full; the one in after is for a tenant past its room,
+// which loses the mark with the key.
 func (l *removalLists) settle(k workqueue.Key, list *removalList, s settling) workqueue.Outcome {
 	l.mu.Lock()
 	defer l.mu.Unlock()
