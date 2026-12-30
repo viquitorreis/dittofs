@@ -612,7 +612,10 @@ func TestARefusedClonePinsItsGuardAndNothingElse(t *testing.T) {
 func TestACloneBehindAnotherCloneDoesNotFenceTheNode(t *testing.T) {
 	left := entity.VersionOf(1)
 
-	var refused atomic.Int64
+	var (
+		refused atomic.Int64
+		phase1  sync.Mutex // held while a phase 1 is asked of the store
+	)
 
 	u := clonedUnit(t, onClone(func(
 		ctx context.Context,
@@ -620,6 +623,9 @@ func TestACloneBehindAnotherCloneDoesNotFenceTheNode(t *testing.T) {
 		op metadata.CloneOp,
 		pending []metadata.PendingOp,
 	) error {
+		phase1.Lock()
+		defer phase1.Unlock()
+
 		if refused.Load() == 0 {
 			first := op
 			first.Version, first.Copied = left, left
@@ -664,7 +670,13 @@ func TestACloneBehindAnotherCloneDoesNotFenceTheNode(t *testing.T) {
 		t.Fatalf("the store delayed the clone %d times, want 5 at least", n)
 	}
 
-	if _, err := u.fs.Store.Content().Resume(t.Context(), u.share.ID, dst, left); err != nil {
+	// The engine's own phase 1 waits until Resume returns: one committed as the
+	// other clone's last batch ends would be a clone this Resume may not run.
+	phase1.Lock()
+	_, err := u.fs.Store.Content().Resume(t.Context(), u.share.ID, dst, left)
+	phase1.Unlock()
+
+	if err != nil {
 		t.Fatal(err)
 	}
 
