@@ -46,9 +46,9 @@ const (
 	churnWrite = 4 << 10 // the longest write
 )
 
-// still reports whether f may take an operation that is not a write: no
-// clone runs from it or onto it, and no phase 1 retry holds it.
-func (c *churn) still(f *churnFile) bool {
+// free reports whether f may take a write: no clone runs from it or onto it.
+// A phase 1 retry may hold its guard.
+func (c *churn) free(f *churnFile) bool {
 	if f.gone || f.clone != nil || c.unbound && f.share.ID == c.two.ID {
 		return false
 	}
@@ -59,7 +59,13 @@ func (c *churn) still(f *churnFile) bool {
 		}
 	}
 
-	return !c.e.GuardHeld(f.id)
+	return true
+}
+
+// still reports whether f may take any operation: it is free, and no phase 1
+// retry holds it.
+func (c *churn) still(f *churnFile) bool {
+	return c.free(f) && !c.e.GuardHeld(f.id)
 }
 
 // answers takes the answers of the clones that ended.
@@ -325,8 +331,8 @@ func (c *churn) content(t *testing.T, f *churnFile) []byte {
 	return p[:n]
 }
 
-// check waits for every file and compares it to what it must read, and wants
-// no removal left unfinished.
+// check waits until no removal is left unfinished and compares every file to
+// what it must read.
 func (c *churn) check(t *testing.T) {
 	t.Helper()
 	c.refuse.Store(false)
@@ -336,6 +342,13 @@ func (c *churn) check(t *testing.T) {
 		return !slices.ContainsFunc(c.files, func(f *churnFile) bool {
 			return f.clone != nil
 		})
+	})
+
+	c.until(t, "every removal finished", func() bool {
+		return len(c.unfinished(t, c.one)) == 0 && len(c.unfinished(t, c.two)) == 0
+	})
+	c.until(t, "no removal left in memory", func() bool {
+		return c.e.SlotsInUse() == 0
 	})
 
 	for i, f := range c.files {
@@ -350,10 +363,6 @@ func (c *churn) check(t *testing.T) {
 				c.step, i, len(got), len(f.want))
 		}
 	}
-
-	c.until(t, "every removal finished", func() bool {
-		return len(c.unfinished(t, c.one)) == 0 && len(c.unfinished(t, c.two)) == 0
-	})
 }
 
 // one step of the churn.
@@ -371,9 +380,10 @@ func (c *churn) next(t *testing.T) {
 		c.unbind(t)
 	case op < 25:
 		c.clock.Advance(time.Duration(c.rng.IntN(8)) * time.Second)
-	case !c.still(f):
+	case !c.free(f):
 	case op < 60:
 		c.write(t, f)
+	case !c.still(f):
 	case op < 80:
 		c.truncate(t, f)
 	case op < 98:
@@ -397,6 +407,11 @@ func TestRemovalsUnderChurnLoseNothing(t *testing.T) {
 
 			for c.step = range churnSteps {
 				c.next(t)
+			}
+
+			// Before the restart, whose recovery would mend what was lost.
+			if !c.unbound {
+				c.check(t)
 			}
 
 			c.reopen(t)
@@ -483,5 +498,9 @@ func (c *churn) dropTwo(t *testing.T) {
 		if c.e.GuardHeld(f.id) {
 			t.Errorf("file %d is guarded after the Drop", i)
 		}
+	}
+
+	if got := c.e.SlotsInUse(); got != 0 {
+		t.Errorf("%d removals counted in memory after the Drop, want 0", got)
 	}
 }

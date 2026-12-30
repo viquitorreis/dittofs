@@ -295,6 +295,7 @@ func (e *Engine) retryLater(r *removal, op entity.RemoveOp, outcome func(error))
 		kind:    r.kind,
 		version: entity.JournalVersion(r.v.Bytes()),
 		end: func() {
+			r.giveBack() // the guard stays held, for no later removal to pass
 			tell(errClosed)
 		},
 	}

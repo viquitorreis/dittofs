@@ -563,6 +563,43 @@ func TestAStopCutBetweenTwoEndsLeavesTheRestToTheNext(t *testing.T) {
 	}
 }
 
+// A release gives its room back before the file's guard is free, or the
+// removal waiting for the guard would find no room and be refused.
+func TestAReleaseGivesItsRoomBackBeforeItsGuard(t *testing.T) {
+	q, b, _, _ := newOwed(t)
+	freed := make(chan struct{})
+	r := &removal{
+		b: b,
+		f: entity.NewFileID(),
+		free: func() {
+			close(freed)
+		},
+	}
+
+	fe := q.e.files.lockFor(r.f)
+	fe.guardDone = make(chan struct{})
+
+	released := make(chan struct{})
+
+	go func() {
+		defer close(released)
+
+		q.e.release(r, false)
+	}()
+
+	// The entry's lock, held here, keeps the guard: ten seconds are a backstop.
+	select {
+	case <-freed:
+	case <-time.After(10 * time.Second):
+		t.Error("the room is not given back while the guard is held")
+	}
+
+	q.e.files.unlock(r.f, fe)
+	inTime(t, "the release", func() {
+		<-released
+	})
+}
+
 // A release that ends after its share's Drop leaves the file's writes to the
 // Drop: noted for the group commit, they would be committed to a share that is
 // gone.

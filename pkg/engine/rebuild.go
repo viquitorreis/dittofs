@@ -49,12 +49,15 @@ func (e *Engine) rebuildRun(o *opened, db *binding, dst entity.FileID, spec jour
 		src:  entity.FileID(spec.Src.Bytes()),
 		dst:  dst,
 		spec: spec,
+		free: func() {}, // its room is taken as it is posted, its journal having no queue before
 		done: make(chan struct{}),
 	}
 	c.rs = &reg{Extent: entity.Extent{Offset: spec.SrcOff, Length: spec.Len}, run: c}
 	c.rd = &reg{Extent: entity.Extent{Offset: spec.DstOff, Length: spec.Len}, dst: true, run: c} // a retry of the clone joins it
-	c.req = cloneRequest{srcShare: entity.ShareID(spec.SrcShare), dstShare: db.share.ID, src: c.src, dst: dst,
-		ext: vfserr.Extent{SrcOff: spec.SrcOff, DstOff: spec.DstOff, Len: spec.Len}}
+	c.req = cloneRequest{
+		srcShare: entity.ShareID(spec.SrcShare), dstShare: db.share.ID, src: c.src, dst: dst,
+		ext: vfserr.Extent{SrcOff: spec.SrcOff, DstOff: spec.DstOff, Len: spec.Len},
+	}
 
 	c.enterShares() // the bindings are this start's: no Unbind has shut either gate
 
@@ -131,8 +134,10 @@ func (e *Engine) rebuildMarker(ctx context.Context, o *opened, b *binding, f ent
 		// A write's recorded modification time of 0 leaves Modify alone, as
 		// one suspended through its open does, a rebuilt clone's copies
 		// included.
-		fe.insert(pendingOp{version: s.version, kind: opWrite, extent: s.extent, at: r.at,
-			setsMtime: s.mtime != 0, lost: s.lost, over: s.over, copy: copied})
+		fe.insert(pendingOp{
+			version: s.version, kind: opWrite, extent: s.extent, at: r.at,
+			setsMtime: s.mtime != 0, lost: s.lost, over: s.over, copy: copied,
+		})
 		inserted = append(inserted, s.version)
 
 		if copied {
@@ -142,7 +147,7 @@ func (e *Engine) rebuildMarker(ctx context.Context, o *opened, b *binding, f ent
 	}
 	e.files.unlock(f, fe)
 
-	o.removals = append(o.removals, queuedRemoval{b: b, o: e.cloneItem(c, r)})
+	o.removals = append(o.removals, queuedRemoval{b: b, c: c, o: e.cloneItem(c, r)})
 	e.d.Logger.Info("clone rebuilt at start from its journal marker",
 		"src", c.src, "dst", f, "kept", len(c.kept))
 
@@ -282,10 +287,13 @@ func (e *Engine) rebuildRemoval(o *opened, b *binding, f entity.FileID, u entity
 		return err
 	}
 
-	r := &removal{b: b, f: f, x: c.rd.Extent, kind: entity.RemoveClone,
-		v: journal.VersionFromBytes(u.Version), at: e.d.Clock.Now()}
+	r := &removal{
+		b: b, f: f, x: c.rd.Extent, kind: entity.RemoveClone,
+		v: journal.VersionFromBytes(u.Version), at: e.d.Clock.Now(),
+	}
 	o.removals = append(o.removals, queuedRemoval{
 		b: b,
+		c: c,
 		o: e.awaitingServed(c, e.clonePhase2(c, r)),
 	})
 	e.d.Logger.Info("clone rebuilt at start from its removal record", "src", c.src, "dst", f)

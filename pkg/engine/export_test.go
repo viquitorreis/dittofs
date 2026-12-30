@@ -1410,3 +1410,35 @@ func (e *Engine) SalvageRefused() error {
 	defer e.mu.Unlock()
 	return e.salvageRefused
 }
+
+// SlotsInUse is the removals holding in-memory work, of every journal.
+func (e *Engine) SlotsInUse() int {
+	return e.WatchSlots()()
+}
+
+// WatchSlots answers SlotsInUse over the journals of now, whose count can
+// then be read once Close let go of them.
+func (e *Engine) WatchSlots() func() int {
+	e.gcMu.Lock()
+	defer e.gcMu.Unlock()
+
+	var lists []*removalLists
+
+	for _, g := range e.gcs {
+		if g.queue != nil {
+			lists = append(lists, g.queue.removals)
+		}
+	}
+
+	return func() int {
+		n := 0
+
+		for _, l := range lists {
+			l.mu.Lock()
+			n += l.slots
+			l.mu.Unlock()
+		}
+
+		return n
+	}
+}

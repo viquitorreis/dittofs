@@ -15,18 +15,20 @@ import (
 type cloneRemovalFunc func(share entity.ShareID, file entity.FileID, r entity.Removal)
 
 // queuedRemoval is what steps 3 and 4 found of one file, for the lists of the
-// journal of b: its unfinished removals or, when it is set, the work of a
-// rebuilt clone.
+// journal of b: its unfinished removals or, when they are set, a rebuilt clone
+// and its work.
 type queuedRemoval struct {
 	b        *binding
 	f        entity.FileID
 	removals []listedRemoval
+	c        *cloneRun
 	o        *obligation
 }
 
 // post lists what was found and posts its file.
 func (r queuedRemoval) post() {
 	if r.o != nil {
+		r.c.free = r.b.gc.queue.reserveRebuilt()
 		r.b.gc.queue.addObligation(r.o)
 
 		return

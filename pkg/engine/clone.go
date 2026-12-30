@@ -328,7 +328,22 @@ func (e *Engine) Clone(ctx context.Context, srcShare entity.ShareID, src entity.
 	if e.doneBefore(req) {
 		return nil
 	}
-	c := &cloneRun{sb: sb, db: db, src: src, dst: dst, req: req, suspend: Suspended(ctx), done: make(chan struct{})}
+
+	free, err := db.gc.queue.reserve()
+	if err != nil {
+		return err
+	}
+
+	c := &cloneRun{
+		sb:      sb,
+		db:      db,
+		src:     src,
+		dst:     dst,
+		req:     req,
+		suspend: Suspended(ctx),
+		free:    free,
+		done:    make(chan struct{}),
+	}
 	c.preparing.Store(true)
 	rs := &reg{Extent: entity.Extent{Offset: x.SrcOff, Length: x.Len}, run: c}
 	rd := &reg{Extent: entity.Extent{Offset: x.DstOff, Length: x.Len}, dst: true, run: c}
@@ -339,6 +354,7 @@ func (e *Engine) Clone(ctx context.Context, srcShare entity.ShareID, src entity.
 	abandon := func(err error) error {
 		e.unregister(dst, rd)
 		e.unregister(src, rs)
+		c.free()
 		close(c.done)
 		return err
 	}
@@ -569,6 +585,7 @@ type cloneRun struct {
 	done      chan struct{}
 	err       error
 	leave     func() // withdraws the clone from both shares' gates (enterShares), once
+	free      func() // gives back its room among the removals with work in memory (reserve), once
 }
 
 // enterShares counts c as work of both its shares until it ends (endClone,
@@ -582,7 +599,13 @@ func (c *cloneRun) enterShares() bool {
 		c.sb.gate.leave()
 		return false
 	}
-	c.leave = leaveOnce(&c.sb.gate, &c.db.gate)
+
+	leave := leaveOnce(&c.sb.gate, &c.db.gate)
+	c.leave = func() {
+		c.free()
+		leave()
+	}
+
 	return true
 }
 
