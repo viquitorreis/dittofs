@@ -827,7 +827,8 @@ instances, and "§8.1 removal wedge" turns green with the undecodable ref.
 - `Dirty`, posted by `Write` after staging, never blocking it: a test fills the queue and asserts the
   write returns (RFC 8 §1.1); `AgeTick` per journal; `RemovalPending`.
 - `Pressure` as a state with its band, and the backoff cap lowered for put-healthy shards.
-- The removal rescan from a per-shard cursor, on `removal.rescan` and on a risen drop count.
+- The removal rescan from a per-shard cursor, on `removal.rescan`, and sooner
+  after a removal is dropped.
 - Tenant weights from share budgets (D13).
 - The first part's removal tests moved over; RFC 8 §6.1's prune `ponytail:` and removal-key `decision:`.
 - Fuzz targets for the unfinished-removal index key and the ref decoders the rebuild and a batch read

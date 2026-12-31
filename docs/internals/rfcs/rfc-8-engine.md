@@ -2214,12 +2214,21 @@ its own reservation and slots, so a deletion storm fills only its own.
   That wait is what `engine_queue_oldest_pending_seconds` reports
   ([§14](#14.%20Observability)).
 - **Removals are re-derived on a timer.** Every `removal.rescan`
-  ([RFC 13](rfc-13-configuration.md#Appendix%20B%20%E2%80%94%20the%20settings), proposed there), and at once when the removal source's drop
-  count has risen since the last scan, the engine reads each served shard's
-  unfinished-removal index from a per-shard cursor and posts a removal key for
-  each file listed, until the shard's reservation refuses one; the next scan
-  resumes at the cursor and wraps at the end. So a removal dropped or lost is
-  dispatched within ⌈the shard's index entries ÷ its reservation⌉ rescans.
+  ([RFC 13](rfc-13-configuration.md#Appendix%20B%20%E2%80%94%20the%20settings), proposed there),
+  counted from the end of the last scan, the engine
+  reads each served shard's unfinished-removal index from a per-shard cursor and
+  posts a removal key for each file listed, until the shard's reservation refuses
+  one; the next scan resumes at the cursor and wraps at the end. A removal the
+  source dropped since the last scan began brings the next one forward, to
+  `offload.retry_min` after the last one ended and no sooner, so a shard that
+  stays full is not read for over and over; the refusal that ends a scan's read
+  of a shard brings none forward. So a removal dropped or lost is dispatched
+  within ⌈the shard's index entries ÷ its reservation⌉ rescans, while the files
+  each scan posts end before the next. A file whose removals keep failing keeps
+  its entry: when such files hold a shard's whole reservation, every scan stops at
+  the same file, and what is behind it waits, with no bound, until one of them
+  ends. An index key that does not decode names no file: a scan logs it and steps
+  past it, while a start and a runtime `Bind` refuse to serve over it.
 - **Retries are the scheduler's.** Inside a pass, only the pipeline's steps retry,
   each within its deadline (O1), and a pass that gives up ends. Its `Run` returns
   one result per file, and the scheduler alone holds O2's backoff per file and
@@ -2270,7 +2279,7 @@ died, and no adapter served a client before all of it was posted.
 
 | Requirement | Check |
 | --- | --- |
-| lost events | Under sustained writes and removals, drop every `Dirty`, `RemovalPending` and `Pressure` event and every third age tick at random with probability ½, and fill the removal source to its reservation. Assert every dirty extent is offered within the maximum age plus one tick of the last tick that ran, and reported offloaded once its commit lands, and every removal reaches done within the rescan bound, with no restart. |
+| lost events | Under sustained writes and removals, drop every `Dirty` and `Pressure` event, every `RemovalPending` a removal's own first transaction posts, and every third age tick at random with probability ½, and fill the removal source to its reservation. Assert every dirty extent is offered within the maximum age plus one tick of the last tick that ran, and reported offloaded once its commit lands, and every removal reaches done within the rescan bound, counted from the last such loss and once the source has room, with no restart. |
 | one run per key | Make the store slow but healthy, so a pass over a 64 MiB file outlasts three age ticks, with a superseded version of the file held under a cut. Assert the file is never in two passes at once, each block is put once, and no commit fails as `ErrInconsistent`. |
 | growth | Stall the consumer; write at full rate to more files than the instance's total. Assert no write waits on the queue, entries never pass the total, posts past a reservation are counted by source, writes are slowed only by capacity pacing, and once the consumer runs every file is offered within the age bound. |
 | starvation | On one journal: a share with 10⁵ due files and a share with one; a share whose store throttles to 1 MB/s while healthy beside a fast one; and 10⁶ files released with the metadata store slowed 10× while a new file is written. Assert the single file is dispatched within the maximum age plus one tick, the fast share's oldest unoffloaded age stays below the maximum age and its pace within 10 % of its baseline, and the new file is offered within the age bound while only `source="removal"` counts drops. |
@@ -4466,7 +4475,7 @@ pipeline states, `count` for operations per commit.
 | --- | --- | --- |
 | dirty bytes, drain rate, time to drain ([§11.4](#11.4%20How%20far%20behind%20offload%20is%2C%20is%20observable)) | `engine_dirty_bytes`, `engine_drain_bytes_per_second`, `engine_drain_seconds` | gauge |
 | age of the oldest unoffloaded extent the journal holds; alert past the share's bound | `engine_unoffloaded_oldest_seconds` | gauge |
-| work-queue entries, labelled `journal`, `source` and `state`, and per share under the worst-n rule; each source's reservation of the instance's total, labelled `journal` and `source` (the instance's total is their sum); events posted, labelled `event` = `dirty`, `age_tick`, `pressure` or `removal_pending` ([§6.1](#6.1%20The%20work%20queue)) | `engine_queue_entries`, `engine_queue_entries_limit`, `engine_queue_events_total` | gauge, gauge, counter |
+| work-queue entries, labelled `journal`, `source` and `state`, and per share under the worst-n rule; each source's reservation of the instance's total, labelled `journal` and `source` (the instance's total is their sum); events posted, labelled `event` = `dirty`, `age_tick`, `pressure` or `removal_pending`, a `removal_pending` the queue refused included ([§6.1](#6.1%20The%20work%20queue)) | `engine_queue_entries`, `engine_queue_entries_limit`, `engine_queue_events_total` | gauge, gauge, counter |
 | age of the oldest entry due and not dispatched, a paused tenant's not counted, and the time of the last run that returned, labelled `journal` and `source` | `engine_queue_oldest_pending_seconds`, `engine_queue_last_done_timestamp_seconds` | gauge |
 | runs in flight and their bound, labelled `journal` and `source`; runs past twice their run timeout ([§6.1.1](#6.1.1%20The%20shared%20work%20scheduler)) | `engine_work_runs_inflight`, `engine_work_runs_inflight_limit`, `engine_work_runs_overdue_total` | gauge, gauge, counter |
 | removals not done, and the age of the oldest, per share under the worst-n rule; phase-2 runs, labelled `result` = `done`, `advanced`, `conflict` or `error`, a run being one bounded `Resume` and the prune after it, the `Resume` committing as many batches as its bound allows ([§8.1](#8.1%20A%20removal%20is%20one%20transaction%2C%20then%20batches)) | `engine_removals_pending`, `engine_removals_oldest_seconds`, `engine_removal_runs_total` | gauge, gauge, counter |

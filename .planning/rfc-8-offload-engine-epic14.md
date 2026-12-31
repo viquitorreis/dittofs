@@ -179,7 +179,7 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
 | R20 | `Pressure` is a state: setting the state it has does nothing, and a change runs the age tick at once, at most once per tick period | invariant | RFC 8 §6.1 | T14.4 |
 | R21 | While pressure is on, every file with dirty bytes is due, and each shard whose store is put-healthy at that tick has its offload backoff cap lowered to `offload.retry_max_pressure`, which pulls in its keys backing off; a put-unhealthy shard keeps `offload.retry_max` | MUST | RFC 8 §6.1, §6.2, §6.3 O2 | T14.4 |
 | R22 | `RemovalPending` posts the file's removal key: from a removal's first transaction, from the rescan and from the rebuild | MUST | RFC 8 §6.1, §8.1 step 4 | T14.5, T14.7 |
-| R23 | Every `removal.rescan`, and at once when the removal source's drop count has risen since the last scan, each served shard's unfinished-removal index is read from a per-shard cursor and a removal key posted per file until the shard's reservation refuses one; the next scan resumes at the cursor and wraps at the end | MUST | RFC 8 §6.1 | T14.7 |
+| R23 | Every `removal.rescan`, counted from the end of the last scan, and sooner when the removal source has dropped a removal since the last scan began, but no sooner than `offload.retry_min` after it ended, each served shard's unfinished-removal index is read from a per-shard cursor and a removal key posted per file until the shard's reservation refuses one; the next scan resumes at the cursor and wraps at the end | MUST | RFC 8 §6.1 | T14.7 |
 | R24 | `removal.rescan` is live: a changed value reaches the next scan without a restart | MUST | RFC 13 Appendix B; RFC 8 §6.1 | T14.7 |
 
 **Rebuild**
@@ -217,7 +217,7 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
 
 | # | Requirement | Kind | Source | Subtasks |
 | --- | --- | --- | --- | --- |
-| R41 | lost events, the queue's half: with `Dirty` and `RemovalPending` events and every third age tick dropped at random with probability ½ and the removal source filled to its reservation, every dirty file is dispatched within the maximum age plus one tick of the last tick that ran, and every removal reaches done within the rescan bound, with no restart | test row | RFC 8 §6.1 Checks | T14.3, T14.7 |
+| R41 | lost events, the queue's half: with `Dirty` events, the `RemovalPending` a removal's own first transaction posts and every third age tick dropped at random with probability ½ and the removal source filled to its reservation, every dirty file is dispatched within the maximum age plus one tick of the last tick that ran, and every removal reaches done within the rescan bound, counted from the last such loss and once the source has room, with no restart | test row | RFC 8 §6.1 Checks | T14.3, T14.7 |
 | R42 | growth, the queue's half: with the consumer stalled and more files written than the instance's total, no write waits on the queue, and every file is dispatched within the age bound once the consumer runs | test row | RFC 8 §6.1 Checks | T14.3 |
 | R43 | starvation, its legs without puts: one share's single due file beside another's many is dispatched within the age bound, and a new file is dispatched within it while many released files run with the metadata store slowed and only `source="removal"` counts drops | test row | RFC 8 §6.1 Checks | T14.10 |
 | R44 | rebuild, the queue's half: after a crash with dirty files, files in backoff, removals between batches, done removals not pruned and a clone between phase-2 batches, every dirty file is dispatched, every removal resumes, every done one is pruned and the clone is answered | test row | RFC 8 §6.1 Checks | T14.10 |
@@ -321,7 +321,12 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
   `Done` over a removal its prefix read cannot see; the file's other entries and the shard's other
   removals go on, except that a record that does not decode stops the file's other removals
   too. The recorded error clears when a later rescan reads the entry cleanly or finds it
-  gone, and the file's next run goes on from there. An orphan entry, one whose removal record is
+  gone, and the file's next run goes on from there. A clone read so, not done and with no work of
+  this node, does not go on: its error and its stall clear too, but its batches must not run without
+  the hold on its source, so its runs fail and stall the file again, until its entry is done or
+  gone. An index key that does not decode names no file: it is yielded with an error of its own and
+  the listing goes on. The rescan logs it and steps past it, and start step 4 and a runtime `Bind`
+  fail on it. An orphan entry, one whose removal record is
   missing, is never removed by the engine: its file stalls, `removal_stalled` names the file (R31),
   and start step 4 keeps failing closed on it until an operator repairs it, the user's decision of
   2026-11-26. A `decision:` at step 4 names the fail-closed
@@ -729,9 +734,11 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
 - **Covers:** R4, R5, R14, R22, R23, R24, R27, R28, R37, R41.
 - **Deliverables:** `kvstore`'s `UnfinishedRemovals` gains a (file, version) to start after, through
   `pages`' `after` key (D6), the declared `Content` and the rebuild following. The rescan per journal
-  on the injected clock, re-armed every `RemovalRescan` as `Settings` holds it at that moment, and at
-  once when the removal source's `Dropped` has risen past the count read when the last scan ended,
-  so the post that stops a scan, refused and counted at a full shard, never starts the next: it first re-posts every work
+  on the injected clock, one `RemovalRescan` after the last scan ended, `Apply` waking it so that a
+  changed period counts from there too. A removal the source dropped since the last scan began
+  brings the next one forward, to `OffloadRetryMin` after the last one ended and no sooner; the post
+  that stops a scan's read of a shard, refused at its full room, brings none forward.
+  It first re-posts every work
   list whose key is absent (D2), then reads each served shard's index from its cursor, posting until a
   post is refused, a bad entry posted with its error recorded on the file's list (D6) and passed,
   resuming there and wrapping at the
@@ -740,13 +747,15 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
 - **Acceptance criteria:**
   - A removal whose post was dropped is dispatched within ⌈the shard's index entries ÷ its
     reservation⌉ rescans, an entry before it whose record stopped decoding while serving included,
-    which stalls only its own file.
+    which stalls only its own file; the files each scan posts end before the next one, since a shard
+    whose whole reservation is held by files that keep failing has no bound (RFC 8 §6.1).
   - A scan resumes where the last one stopped, and wraps; a changed `removal.rescan` sets the next
     period.
 - **Tests:** **lost events, the removal half** (R41): the removal source sized down and filled to its
-  reservation, so `RemovalPending` posts drop, and D11's seam dropping each `RemovalPending` with
-  probability ½ from a seeded source; assert every removal reaches done within the rescan
-  bound, with no restart (catches a rescan from the start each time and one that never wraps, R23);
+  reservation, so `RemovalPending` posts drop, and D11's seam dropping each `RemovalPending` of a
+  removal's own first transaction with probability ½ from a seeded source; assert every removal
+  reaches done within the rescan bound, counted from the last loss and once the source has room,
+  with no restart (catches a rescan from the start each time and one that never wraps, R23);
   the same with one entry early in the index made undecodable while serving, whose file raises
   `removal_stalled` and whose neighbours reach done, then the record repaired, after which the next
   rescan clears the recorded error and the file's removal reaches done (R27, D6); a dropped post triggers a scan before
