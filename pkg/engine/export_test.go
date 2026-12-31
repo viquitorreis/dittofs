@@ -812,13 +812,18 @@ func (e *Engine) RemovalsPending() int {
 
 // WakeQueues has every journal's work queue look at the clock, once it has run
 // its first removal: a test's scheduler timers stand still (see apartClock).
-func (e *Engine) WakeQueues() {
+// It answers whether no removal of any of them runs or is due.
+func (e *Engine) WakeQueues() (quiet bool) {
 	e.gcMu.Lock()
 	defer e.gcMu.Unlock()
 
+	quiet = true
+
 	for _, g := range e.gcs {
-		g.queue.removalsQuiet()
+		quiet = g.queue.removalsQuiet() && quiet
 	}
+
+	return quiet
 }
 
 // StopRemovalWork ends every journal's work queue and removal work, as Close

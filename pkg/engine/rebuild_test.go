@@ -103,7 +103,10 @@ func (r *rig) writeErr(t *testing.T, s entity.ShareID, f entity.FileID, off int6
 	return err
 }
 
-// until advances the rig's clock past the queue's backoff until cond holds.
+// until advances the rig's clock past the queue's backoff until cond holds. It
+// moves the clock only while no removal runs or is due: a clock that passes the
+// bound of a run under way cuts it, so a slow run would never finish and would
+// count as failed.
 func (r *rig) until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -111,8 +114,9 @@ func (r *rig) until(t *testing.T, what string, cond func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("never: %s", what)
 		}
-		r.clock.Advance(time.Second)
-		r.e.WakeQueues()
+		if r.e.WakeQueues() {
+			r.clock.Advance(time.Second)
+		}
 		time.Sleep(time.Millisecond)
 	}
 }
@@ -330,11 +334,14 @@ func TestARebuiltCloneWaitingForItsSourceRaisesRemovalStalled(t *testing.T) {
 	m.begin(t)
 	m.run()
 
+	// Each try waits out the conflict bound on the real clock.
+	m.e.SetConflictBound(10 * time.Millisecond)
 	m.until(t, "the rebuilt clone removal_stalled", func() bool { return m.e.RemovalStalled(m.dst) })
 	if !namesShare(m.e.Stats(), m.one.ID, "removal_stalled") {
 		t.Fatal("Stats does not name removal_stalled for the destination while the clone waits for its source shard")
 	}
 
+	m.e.SetConflictBound(time.Minute)
 	m.serve(t)
 	m.until(t, "removal_stalled cleared once the source is served", func() bool {
 		return !namesShare(m.e.Stats(), m.one.ID, "removal_stalled")
@@ -410,10 +417,13 @@ func TestARebuiltCloneOnceServedNoLongerSaysItWaits(t *testing.T) {
 		return ""
 	}
 
+	// Each try waits out the conflict bound on the real clock.
+	m.e.SetConflictBound(10 * time.Millisecond)
 	m.until(t, "the clone stalled by its source's shard", func() bool {
 		return strings.HasSuffix(stalled(), waits)
 	})
 
+	m.e.SetConflictBound(time.Minute)
 	m.content.freeze(true)
 	m.serve(t)
 	m.until(t, "the clone stalled by its own phase 2", func() bool {
@@ -482,6 +492,8 @@ func TestARebuiltCloneWaitsForItsSourcesShard(t *testing.T) {
 	resumed := m.content.resumed(m.dst)
 	m.begin(t)
 	m.run()
+	// Each try waits out the conflict bound on the real clock.
+	m.e.SetConflictBound(10 * time.Millisecond)
 	m.until(t, "removal_stalled for the destination", func() bool { return m.e.RemovalStalled(m.dst) })
 	if n := m.content.resumed(m.dst); n != resumed {
 		t.Errorf("the clone's phase 2 ran %d times before its source's shard was served", n-resumed)
@@ -492,6 +504,7 @@ func TestARebuiltCloneWaitsForItsSourcesShard(t *testing.T) {
 	if err := m.writeErr(t, m.one.ID, m.src, 0); !isDelay(err, vfserr.DelayClone) {
 		t.Errorf("a write into the source extent while the clone waits: %v, want DelayClone", err)
 	}
+	m.e.SetConflictBound(time.Minute)
 	m.serve(t)
 	m.cloneDone(t, m.src, m.dst)
 	if m.e.RemovalStalled(m.dst) || !logged(m.logs, slog.LevelInfo, "removal_stalled cleared", m.dst) {

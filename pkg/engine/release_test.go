@@ -249,8 +249,8 @@ func TestARetriedRemovalOfAFileGoneCommitsNoWriteBelowIt(t *testing.T) {
 func TestAStalledReleaseEndedByAnAbort(t *testing.T) {
 	on := new(atomic.Bool)
 	u := newUnit(t, onRemove(removalStalledWhile(on)))
-	u.e.SetConflictBound(10 * time.Millisecond) // each retry stalls this long, not a second
-	f := u.create(t, "a")                       // linked: its name holds it, so phase 1 aborts once it runs
+	u.cutCallsAfter(10 * time.Millisecond) // each retry stalls this long, not a second
+	f := u.create(t, "a")                  // linked: its name holds it, so phase 1 aborts once it runs
 	u.write(t, f, 0, fill(8, 'a'))
 	on.Store(true)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

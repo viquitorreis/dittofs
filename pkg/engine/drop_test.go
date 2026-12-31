@@ -713,8 +713,9 @@ func TestDropEndsAReleasesRetryWithUnavailableAndNoDone(t *testing.T) {
 	}
 
 	for !r.e.RemovalStalled(f) {
-		r.clock.Advance(time.Second)
-		r.e.WakeQueues()
+		if r.e.WakeQueues() {
+			r.clock.Advance(time.Second)
+		}
 		runtime.Gosched()
 	}
 

@@ -312,7 +312,7 @@ func TestAHungHoldOrReleaseIsCutAndCounted(t *testing.T) {
 		return nil
 	}
 	u := clonedUnit(t, func(d *engine.Deps) { d.Holds = h; x.Content = d.Content; d.Content = x })
-	u.e.SetConflictBound(10 * time.Millisecond)
+	u.cutCallsAfter(10 * time.Millisecond)
 	src := u.committedFile(t, "src", fill(mib, 's'))
 	dst := u.create(t, "dst")
 	g := u.committedFile(t, "g", fill(16, 'g'))

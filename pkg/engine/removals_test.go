@@ -65,7 +65,18 @@ func (u *unit) unpruned(t *testing.T, f entity.FileID) int {
 	return n
 }
 
-// until advances the unit's clock past the queue's backoff until cond holds.
+// cutCallsAfter has the conflict bound cut each store call of a removal run
+// after d. The bound is on real time, and a run's own deadline on the unit's
+// clock: past already, it would leave the bound out.
+func (u *unit) cutCallsAfter(d time.Duration) {
+	u.e.SetConflictBound(d)
+	u.clock.Jump(restartAt.Sub(u.clock.Now()))
+}
+
+// until advances the unit's clock past the queue's backoff until cond holds. It
+// moves the clock only while no removal runs or is due: a clock that passes the
+// bound of a run under way cuts it, so a slow run would never finish and would
+// count as failed.
 func (u *unit) until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -73,8 +84,9 @@ func (u *unit) until(t *testing.T, what string, cond func() bool) {
 		if time.Now().After(deadline) {
 			t.Fatalf("never: %s", what)
 		}
-		u.clock.Advance(time.Second)
-		u.e.WakeQueues()
+		if u.e.WakeQueues() {
+			u.clock.Advance(time.Second)
+		}
 		time.Sleep(time.Millisecond)
 	}
 }
@@ -172,7 +184,7 @@ func TestAStalledPhase2HoldsNoOther(t *testing.T) {
 			}
 			return next.Resume(ctx, s, file)
 		}))
-	u.e.SetConflictBound(10 * time.Millisecond)
+	u.cutCallsAfter(10 * time.Millisecond)
 	f = u.create(t, "f")
 	g := u.create(t, "g")
 	for _, id := range []entity.FileID{f, g} {
