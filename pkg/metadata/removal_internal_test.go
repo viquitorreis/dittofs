@@ -474,6 +474,33 @@ func TestHoleCredit(t *testing.T) {
 	})
 }
 
+// One page's records are read in one batch, so a store that costs a round
+// trip per read pays one for the page's records, not one per removal.
+func TestUnfinishedRemovalsReadsAPageInOneBatch(t *testing.T) {
+	var c *kv.Counting
+	f := newContentFix(t, countingWrap(&c))
+	file := f.file(0)
+	f.putRemovals(file)
+	c.TakeReads()
+
+	var got []UnfinishedRemoval
+	for u, err := range f.s.Content().UnfinishedRemovals(
+		context.Background(), f.share, 0, entity.FileID{}, entity.JournalVersion{},
+	) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, u)
+	}
+	if len(got) != 3 {
+		t.Fatalf("listed %d removals, want 3", len(got))
+	}
+	// One Scan of the index and one GetMany of its records.
+	if reads := c.TakeReads(); reads != 2 {
+		t.Errorf("read calls for one page of 3 removals: %d, want 2", reads)
+	}
+}
+
 // RFC 6 §6.4's recovery reads one shard's range of the unfinished-removal
 // index. An entry is written with its removal and stays until the prune, not
 // until done, so a removal done but not pruned is still found. A released
@@ -785,6 +812,16 @@ func (r failReader) Get(key []byte) ([]byte, error) {
 	}
 
 	return r.Reader.Get(key)
+}
+
+func (r failReader) GetMany(keys [][]byte) ([][]byte, error) {
+	for _, key := range keys {
+		if r.key != nil && bytes.Equal(key, r.key) {
+			return nil, errReadFailed
+		}
+	}
+
+	return r.Reader.GetMany(keys)
 }
 
 // A store that fails a read ends the listing with that error, and no entry is

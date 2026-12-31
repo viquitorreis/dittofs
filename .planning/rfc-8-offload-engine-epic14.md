@@ -197,7 +197,7 @@ the scheduler itself guarantees is epic 13's, held by its tests; a row here stat
 | --- | --- | --- | --- | --- |
 | R29 | Phase 2 runs from the work queue: batches within `K` from the removal's cursor until done, each under the metadata deadline | MUST | RFC 8 §8.1 step 5 | T14.5 |
 | R30 | A failed phase-2 run, a bounded `Resume` and the prune after it, returns `Retry` and is backed off between `offload.retry_min` and `offload.retry_max`, at most a third of the self-fence's 30 s unless `offload.retry_min` is longer, for as long as the node is the shard's primary, or re-derived by the rescan if its tenant's reservation shrank; a phase-2 batch or a prune failing at the metadata deadline backs off the same way | MUST | RFC 8 §8.1, §11.2 | T14.5, T14.6 |
-| R31 | After five consecutive failed runs the removal is `removal_stalled`, naming the file and the removal's kind, cleared by its next run that advances or finishes; the count is kept by the removal; a clone's is unhealthy | MUST | RFC 8 §8.1 | T14.6 |
+| R31 | After five consecutive failed runs the removal is `removal_stalled`, naming the file and the removal's kind, cleared by its next run that advances or finishes, or by a rescan that reads again, or finds gone, the entry that could not be read; the count is kept by the removal; a clone's is unhealthy | MUST | RFC 8 §8.1 | T14.6, T14.7 |
 | R32 | A pending release, and a truncate or deallocate whose phase 1 its call could not commit, retry phase 1 from the scheduler with no goroutine of their own, keeping the file's guard until phase 1 commits or the retry ends; a failed existence commit after a terminal failure is retried the same way | MUST | RFC 8 §8.1 | T14.6 |
 | R33 | A rebuilt clone's batches run only once `Holds.Served` returns for the source's shard, and that wait is itself a scheduled batch, whose context the scheduler's `Stop` cancels | MUST | RFC 8 §2.5 step 4 | T14.6 |
 | R34 | A phase-1 retry cancelled by `Close`, a clone's destination included, stays out of the last group commit, its pending operations left for recovery | MUST | RFC 8 §2.5 stop step 2, §8.1 | T14.6 |
@@ -731,7 +731,7 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
 **Subtask T14.7 estimate: 1.5 man-days.**
 
 - **Track:** A. **Depends on:** T14.5, T14.6.
-- **Covers:** R4, R5, R14, R22, R23, R24, R27, R28, R37, R41.
+- **Covers:** R4, R5, R14, R22, R23, R24, R27, R28, R31, R37, R41.
 - **Deliverables:** `kvstore`'s `UnfinishedRemovals` gains a (file, version) to start after, through
   `pages`' `after` key (D6), the declared `Content` and the rebuild following. The rescan per journal
   on the injected clock, one `RemovalRescan` after the last scan ended, `Apply` waking it so that a
@@ -746,9 +746,10 @@ docs/internals/rfcs/rfc-8-engine.md  this pull request: §2.6's Watch and Loop (
   counts `removal_pending`. Consumed by T14.10.
 - **Acceptance criteria:**
   - A removal whose post was dropped is dispatched within ⌈the shard's index entries ÷ its
-    reservation⌉ rescans, an entry before it whose record stopped decoding while serving included,
-    which stalls only its own file; the files each scan posts end before the next one, since a shard
-    whose whole reservation is held by files that keep failing has no bound (RFC 8 §6.1).
+    reservation⌉ rescans that find the reservation free, an entry before it whose record stopped
+    decoding while serving included, which stalls only its own file; the files each scan posts end
+    before the next one, since a shard whose whole reservation is held by files that keep failing
+    has no bound (RFC 8 §6.1).
   - A scan resumes where the last one stopped, and wraps; a changed `removal.rescan` sets the next
     period.
 - **Tests:** **lost events, the removal half** (R41): the removal source sized down and filled to its

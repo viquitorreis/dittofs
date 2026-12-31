@@ -100,13 +100,13 @@ func (c Content) UnfinishedRemovals(
 		start = removalIndexKey(share, shard, file, after)
 	}
 
-	listing := pages(
+	listing := pagesBatch(
 		ctx,
 		c.s.kv,
 		prefix,
 		start,
-		func(r kv.Reader, row kv.KeyValue) (removalEntry, error) {
-			return readRemovalEntry(r, share, row.Key[len(prefix):])
+		func(r kv.Reader, keys [][]byte, page []removalEntry) ([]removalEntry, error) {
+			return readRemovalEntries(r, share, prefix, keys, page)
 		},
 	)
 
@@ -132,43 +132,59 @@ type removalEntry struct {
 	bad     error
 }
 
-// readRemovalEntry is the entry whose index key ends in suffix. Its error is
-// one that ends the listing: a store that fails a read says nothing of the
-// record.
-func readRemovalEntry(r kv.Reader, share entity.ShareID, suffix []byte) (removalEntry, error) {
-	file, v, err := readRemovalIndexEntry(suffix)
-	if err != nil {
-		return removalEntry{bad: fmt.Errorf("%w: %w", entity.ErrRemovalKeyUnread, err)}, nil
-	}
+// readRemovalEntries is the entry of each index key of a page, its record read
+// with the page's other records in one GetMany. An entry whose key does not
+// decode carries ErrRemovalKeyUnread, and one whose record is missing or does
+// not decode carries that error; the listing goes on past both. A store that
+// fails the batch read ends the listing: it says nothing of any record.
+func readRemovalEntries(r kv.Reader, share entity.ShareID, prefix []byte, keys [][]byte, page []removalEntry) ([]removalEntry, error) {
+	records := make([][]byte, 0, len(keys))
+	at := make([]int, 0, len(keys))
 
-	e := removalEntry{
-		removal: UnfinishedRemoval{
+	for _, key := range keys {
+		file, v, err := readRemovalIndexEntry(key[len(prefix):])
+		if err != nil {
+			page = append(page, removalEntry{bad: fmt.Errorf("%w: %w", entity.ErrRemovalKeyUnread, err)})
+
+			continue
+		}
+
+		at = append(at, len(page))
+		page = append(page, removalEntry{removal: UnfinishedRemoval{
 			File:    file,
 			Version: v,
-		},
+		}})
+		records = append(records, removalKey(share, file, v))
 	}
 
-	b, err := r.Get(removalKey(share, file, v))
-	if errors.Is(err, kv.ErrNotFound) {
-		e.bad = err
-
-		return e, nil
+	if len(records) == 0 {
+		return page, nil
 	}
 
+	values, err := r.GetMany(records)
 	if err != nil {
-		return removalEntry{}, err
+		return nil, err
 	}
 
-	m, err := decodeRemoval(v, b)
-	if err != nil {
-		e.bad = err
+	for i, b := range values {
+		e := &page[at[i]]
+		if b == nil {
+			e.bad = kv.ErrNotFound
 
-		return e, nil
+			continue
+		}
+
+		m, err := decodeRemoval(e.removal.Version, b)
+		if err != nil {
+			e.bad = err
+
+			continue
+		}
+
+		e.removal.Removal = m
 	}
 
-	e.removal.Removal = m
-
-	return e, nil
+	return page, nil
 }
 
 // readRemovalIndexEntry is the file and version an unfinished-removal

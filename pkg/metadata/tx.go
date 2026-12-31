@@ -115,6 +115,50 @@ func pages[T any](ctx context.Context, db kv.KV, prefix, after []byte, load func
 	}
 }
 
+// pagesBatch is pages for a load that reads a whole page at once: load gets
+// the page's keys, cloned because the scan's are the iterator's, and returns
+// the entries to yield. A listing whose records are read by key takes one
+// round trip for the page's records rather than one per key.
+func pagesBatch[T any](ctx context.Context, db kv.KV, prefix, after []byte, load func(kv.Reader, [][]byte, []T) ([]T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		var page []T
+		var keys [][]byte
+		for {
+			var last []byte
+			err := db.View(ctx, func(r kv.Reader) error {
+				page, keys, last = page[:0], keys[:0], nil
+				for kvp, err := range r.Scan(prefix, after) {
+					if err != nil {
+						return err
+					}
+					keys = append(keys, bytes.Clone(kvp.Key))
+					if len(keys) == pageSize {
+						last = bytes.Clone(kvp.Key)
+						break
+					}
+				}
+				var err error
+				page, err = load(r, keys, page)
+				return err
+			})
+			if err != nil {
+				var zero T
+				yield(zero, err)
+				return
+			}
+			for _, v := range page {
+				if !yield(v, nil) {
+					return
+				}
+			}
+			if last == nil {
+				return
+			}
+			after = last
+		}
+	}
+}
+
 // counter reads the counter at key, an absent counter being zero.
 func counter(ctx context.Context, db kv.KV, key []byte) (uint64, error) {
 	var v uint64

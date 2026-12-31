@@ -95,6 +95,12 @@ func (l *removalLists) rescanLoop(since time.Duration) {
 // room stays full refuses one at every truncate, and each would read the index
 // again for nothing. Rescan at once if a removal waiting offload.retry_min for
 // the room just given back is seen to hold space a client needs.
+//
+// decision: a rescan that stopped at a full room does not bring the next one
+// forward either, so after a storm of deletes a share gets back one room of
+// removals per removal.rescan, however fast the room empties. Come again after
+// offload.retry_min when the rescan listed something new, if the deletion-storm
+// benchmark shows the space coming back too late.
 func (e *Engine) rescanEvery(missed bool) time.Duration {
 	s := e.settings.Load()
 
@@ -311,7 +317,8 @@ func (l *removalLists) beginTurn(b *binding) {
 // last.
 //
 // An entry whose key does not decode is stepped past: nobody can name its
-// file, and the start of the share refuses to serve on it.
+// file. A start of the engine refuses to serve on it, and a runtime Bind
+// answers an error.
 func (l *removalLists) readIndex(
 	b *binding,
 	at rescanMark,

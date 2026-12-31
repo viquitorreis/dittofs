@@ -91,6 +91,7 @@ var components = []struct {
 	{entity.ErrSystemSecurity, answerOf{http.StatusForbidden, "system_security", false}},
 	{entity.ErrInconsistent, answerOf{http.StatusInternalServerError, "inconsistent", false}},
 	{entity.ErrBadRow, answerOf{http.StatusInternalServerError, "bad_row", false}},
+	{entity.ErrRemovalKeyUnread, answerOf{http.StatusInternalServerError, "removal_key_unread", false}},
 	{entity.ErrMoving, answerOf{http.StatusConflict, "moving", true}},
 	{entity.ErrRehoming, answerOf{http.StatusConflict, "rehoming", true}},
 	// The installation's state refuses a new share, for good.

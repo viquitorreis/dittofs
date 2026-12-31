@@ -2223,12 +2223,13 @@ its own reservation and slots, so a deletion storm fills only its own.
   `offload.retry_min` after the last one ended and no sooner, so a shard that
   stays full is not read for over and over; the refusal that ends a scan's read
   of a shard brings none forward. So a removal dropped or lost is dispatched
-  within ⌈the shard's index entries ÷ its reservation⌉ rescans, while the files
-  each scan posts end before the next. A file whose removals keep failing keeps
-  its entry: when such files hold a shard's whole reservation, every scan stops at
-  the same file, and what is behind it waits, with no bound, until one of them
-  ends. An index key that does not decode names no file: a scan logs it and steps
-  past it, while a start and a runtime `Bind` refuse to serve over it.
+  within ⌈the shard's index entries ÷ its reservation⌉ rescans that find the
+  reservation free, while the files each scan posts end before the next. A file
+  whose removals keep failing keeps its entry: when such files hold a shard's
+  whole reservation, every scan stops at the same file, and what is behind it
+  waits, with no bound, until one of them ends. An index key that does not
+  decode names no file: a scan logs it and steps past it, while a start refuses
+  to serve over it and a runtime `Bind` answers an error.
 - **Retries are the scheduler's.** Inside a pass, only the pipeline's steps retry,
   each within its deadline (O1), and a pass that gives up ends. Its `Run` returns
   one result per file, and the scheduler alone holds O2's backoff per file and
@@ -3303,9 +3304,11 @@ It masks nothing, so it has no first transaction.
   the shard's primary, or the rescan re-derives it if its tenant's reservation
   shrank ([§6.1.1](#6.1.1%20The%20shared%20work%20scheduler)). After five consecutive failed runs
   the removal is the condition `removal_stalled`, naming the file and the
-  removal's kind, cleared by its next run that advances or finishes; the count is kept by
-  the removal, which the file's guard makes the file's only one at a time. A stalled clone holds writes to
-  its destination extent, so its condition is unhealthy rather than degraded.
+  removal's kind, cleared by its next run that advances or finishes, or by a
+  rescan that reads again, or finds gone, the entry that could not be read; the
+  count is kept by the removal, which the file's guard makes the file's only
+  one at a time. A stalled clone holds writes to its destination extent, so its
+  condition is unhealthy rather than degraded.
 - A release that cannot finish within its call is pending, not failed: one
   whose phase 1 has not committed at the call's deadline, the journal's
   `Delete` done; one of a clone's destination held behind that clone past its

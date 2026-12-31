@@ -234,7 +234,7 @@ func TestProblemAnswers(t *testing.T) {
 		{status: 422}:                  {"idempotency_mismatch"},
 		{status: 428}:                  {"precondition_required"},
 		{status: 429, retryable: true}: {"throttled"},
-		{status: 500}:                  {"inconsistent", "bad_row", "lost", "corrupt", "io", "file_open", "io_error", "uncommitted_version", "wrong_role"},
+		{status: 500}:                  {"inconsistent", "bad_row", "removal_key_unread", "lost", "corrupt", "io", "file_open", "io_error", "uncommitted_version", "wrong_role"},
 		{status: 503, retryable: true}: {"starting", "unavailable", "grace", "grace_period", "closed", "sync_marks",
 			"material_unavailable", "unknown_material", "in_doubt"},
 	}

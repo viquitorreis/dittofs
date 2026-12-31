@@ -608,6 +608,50 @@ func (r *rescanRig) early(t *testing.T) {
 	synctest.Wait()
 }
 
+// A retry_min longer than removal.rescan does not put off the rescan after a
+// refusal.
+func TestARefusalNeverPutsTheNextRescanOff(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.periods(t, rescanPeriod, 3*rescanPeriod)
+		r.start(t, s)
+
+		f := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, f)
+
+		r.wait(rescanPeriod)
+		r.wantLeft(t, "a period after the refusal", s, 0, f)
+	})
+}
+
+// A key that does not decode in the place of a file's unread entry may be that
+// entry, so the file stays stalled on it.
+func TestAnUnreadEntryIsKeptWhileItsKeyDoesNotDecode(t *testing.T) {
+	rescanBubble(t, 1, 1, func(t *testing.T, r *rescanRig) {
+		s := r.shares[0]
+		r.start(t, s)
+
+		f := r.files(t, s, 1)[0]
+		r.lose(t, s, 1, f)
+
+		v := r.removals(t, s, f)[0]
+		damage(t, r.db, removalRecord(s.ID, f, v), []byte{0xff})
+
+		for range 7 {
+			r.wait(rescanPeriod)
+		}
+
+		entry := removalEntry(s, f, v)
+		damage(t, r.db, entry, nil)
+		damage(t, r.db, entry[:len(entry)-1], []byte{})
+		r.wait(rescanPeriod)
+
+		if r.stalled(s, f) == "" {
+			t.Error("the file is no longer stalled, though the key that does not decode may be its entry")
+		}
+	})
+}
+
 // A removal refused for a full room is not left for a whole period: the next
 // rescan comes offload.retry_min after the last one, or after the journal was
 // first served, and no sooner.
